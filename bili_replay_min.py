@@ -18,6 +18,8 @@ REQUEST_RETRY_DELAY_SECONDS = 2
 FFMPEG_TIMEOUT_SECONDS = 300
 FFMPEG_RW_TIMEOUT_US = 60_000_000
 FFMPEG_RETRIES = 5
+# 输出文件停滞多少秒视为 CDN 卡流，提前杀掉重试（不必等满 300s 硬超时）
+FFMPEG_STALL_SECONDS = 90
 
 def init(cookie_str : str, headers=None, ffmpeg_path=None):
     global COOKIES, HEADERS, FFMPEG
@@ -60,31 +62,59 @@ def get_streams(live_info):
     data = _get_json(url)
     return data["data"]["list"]
 
-def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEOUT_SECONDS):
+def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEOUT_SECONDS, stall_seconds=FFMPEG_STALL_SECONDS):
     args = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
     args += ["-rw_timeout", str(FFMPEG_RW_TIMEOUT_US)]
     args += ["-ss", str(start), "-i", m3u8_url, "-t", str(duration)]
     args += ["-c", "copy", "-movflags", "+faststart"]
     args += [output_path]
     clip_name = Path(output_path).name
+    out_path = Path(output_path)
     last_exc = None
     for attempt in range(1, FFMPEG_RETRIES + 1):
         print(
             f"[INFO] 开始导出片段 {clip_name} attempt={attempt}/{FFMPEG_RETRIES} "
-            f"start={start:.3f}s duration={duration:.3f}s timeout={timeout}s"
+            f"start={start:.3f}s duration={duration:.3f}s timeout={timeout}s stall={stall_seconds}s"
         )
         started_at = time.monotonic()
-        try:
-            proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            last_exc = RuntimeError(f"ffmpeg 裁剪超时（>{timeout}s）")
-        else:
+        proc = subprocess.Popen(
+            args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="ignore",
+        )
+        # 等待时也要排空 stderr，否则 FFmpeg 可能因管道写满而停滞。
+        last_size = -1
+        last_grow = started_at
+        while True:
+            try:
+                _, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                try:
+                    size = out_path.stat().st_size
+                except OSError:
+                    size = last_size
+                if size != last_size:
+                    last_size = size
+                    last_grow = now
+                if now - started_at >= timeout:
+                    last_exc = RuntimeError(f"ffmpeg 裁剪超时（{timeout}s）")
+                elif now - last_grow >= stall_seconds:
+                    last_exc = RuntimeError(f"ffmpeg 输出停滞超过 {stall_seconds}s，提前重试")
+                else:
+                    continue
+                proc.kill()
+                proc.communicate()
+                break
+            except BaseException:
+                proc.kill()
+                proc.communicate()
+                raise
             if proc.returncode == 0:
                 elapsed = time.monotonic() - started_at
                 print(f"[INFO] 导出完成 {clip_name} elapsed={elapsed:.1f}s")
                 return
-            stderr = (proc.stderr or "").strip()
-            last_exc = RuntimeError(f"ffmpeg 裁剪失败: {stderr}")
+            last_exc = RuntimeError(f"ffmpeg 裁剪失败: {(stderr or '').strip()}")
+            break
         elapsed = time.monotonic() - started_at
         if attempt < FFMPEG_RETRIES:
             print(f"[WARN] 导出失败 {clip_name} attempt={attempt}/{FFMPEG_RETRIES} elapsed={elapsed:.1f}s err={last_exc}")

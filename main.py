@@ -1,5 +1,6 @@
 import asyncio
 import os
+import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,7 +22,7 @@ from tqdm import tqdm
 
 COOKIE_FILE = Path("cookie.txt")
 RECORDING_TAB_MODES = [('计分', ['全部']), ('不计分', ['全部'])]
-QUERY_RANGE_SECONDS = 864000
+QUERY_RANGE_SECONDS = 186400
 REPLAY_BATTLE_LOOKBACK_SECONDS = 20 * 60
 REQUEST_RETRIES = 20
 REQUEST_RETRY_DELAY_SECONDS = 2
@@ -208,6 +209,24 @@ def _build_stream_parts(streams: Sequence[dict], clip_start_time: float, clip_en
     return parts, gaps
 
 
+def _clip_is_complete(path: Path, expected_duration: float) -> bool:
+    """已存在且 ffprobe 可读出与计划一致的时长才算完整；中断的残片视为缺失需重新下载。"""
+    ffprobe = Path(__file__).resolve().parent / "bin" / "ffprobe.exe"
+    if not ffprobe.exists():
+        ffprobe = Path("ffprobe")
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        result = subprocess.run(
+            [str(ffprobe), "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode == 0 and abs(float(result.stdout.strip()) - expected_duration) <= 2.0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def _export_highlight_clip(streams: Sequence[dict], replay_start_time: float, start_offset: float, duration: float, output_path: Path):
     clip_start_time = replay_start_time + start_offset
     clip_end_time = clip_start_time + duration
@@ -330,13 +349,18 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None) 
             pad_after=5,
         )
         if not merged_clips:
-            raise HighlightPipelineError("近 24 小时内未检测到精彩时刻，或录像尚未生成。")
+            raise HighlightPipelineError("近期未检测到精彩时刻，或录像尚未生成。")
 
         success_count = 0
         failed_current = []
         clip_files_current = []
         for s, d in _progress(merged_clips, show_progress, desc="导出精彩片段", unit="段"):
             output_path = output_dir / f"clip_{int(start_time+s)}_{int(d)}.mp4"
+            if _clip_is_complete(output_path, d):
+                print(f"[INFO] 片段已存在且完整，跳过下载：{output_path.name}")
+                success_count += 1
+                clip_files_current.append(str(output_path.resolve()))
+                continue
             try:
                 _export_highlight_clip(
                     streams,
