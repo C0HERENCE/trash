@@ -19,6 +19,7 @@ from bilibili.bili_auth import (
     write_cookie_file,
 )
 from bilibili import bili_login
+from bilibili.replay_section import add_replay
 from bili_replay_min import init, get_replay_list
 from g4p_battles import g4p_login
 from main import run_highlight_pipeline
@@ -111,8 +112,7 @@ def _run_concat(output_dir: Path):
     if not script.exists():
         print("[ERROR] concat_clips.py not found.")
         return False
-    cmd = [sys.executable, str(script), "--dir", str(output_dir), "--out", "clips_all.mp4"]
-    # cmd = [sys.executable, str(script), "--dir", str(output_dir), "--out", "clips_all.mp4", "--strategy", "copy"]
+    cmd = [sys.executable, str(script), "--dir", str(output_dir), "--out", "clips_all.mp4", "--strategy", "reencode"]
     print(f"[INFO] Merging clips in {output_dir} ...")
     try:
         subprocess.run(cmd, check=True)
@@ -267,7 +267,8 @@ def do_upload():
     return _upload_video_path(video_path, template, replay_start_time=replay_start_time)
 
 
-def _upload_video_path(video_path: Path, template: dict, replay_start_time: int | None = None) -> int:
+def _upload_video_path(video_path: Path, template: dict, replay_start_time: int | None = None,
+                       *, local_job=None) -> int:
     tid = template.get("tid", 4)
     tags = template.get("tags", [])
     cover_path = template.get("cover_path", "")
@@ -284,7 +285,7 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
         print(f"[ERROR] Cover file not found: {cover_path}")
         return 1
 
-    credential = _ensure_bili_credential()
+    credential = local_job.credential if local_job is not None else _ensure_bili_credential()
     if not credential:
         print("[ERROR] Bilibili login missing/invalid.")
         return 1
@@ -317,18 +318,20 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
         delay_time=template.get("delay_time") or None,
     )
 
-    uploader = video_uploader.VideoUploader(
-        pages=[page],
-        meta=meta,
-        credential=credential,
-        line=video_uploader.Lines.QN
-    )
+    submitted_cid = None
+    submit_started = False
 
     def _log_upload_event(payload):
+        nonlocal submitted_cid, submit_started
         if not isinstance(payload, dict):
             return
         name = payload.get("name")
         data = payload.get("data")
+        if name == "PRE_SUBMIT":
+            submit_started = True
+            if local_job is not None:
+                local_job.before_submit(data)
+            submitted_cid = data[0]["videos"][0]["cid"]
         if name in {"PREUPLOAD", "PRE_COVER", "AFTER_COVER", "PRE_SUBMIT"}:
             print(f"[INFO] {name}")
             return
@@ -342,19 +345,52 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
                 total = info.get("total_chunk_count", 0)
                 print(f"[INFO] Upload chunk {idx}/{total}")
 
-    uploader.add_event_listener("__ALL__", _log_upload_event)
+    # 只允许在提交稿件之前换线，防止回执丢失时重复投稿。
+    upload_lines = [
+        video_uploader.Lines.BDA2,
+        video_uploader.Lines.QN,
+        video_uploader.Lines.WS,
+        video_uploader.Lines.BLDSA,
+    ]
 
     print("[INFO] Uploading...")
-    try:
-        result = sync(uploader.start())
-    except Exception as exc:
-        print(f"[ERROR] Upload failed: {exc}")
+    result = None
+    last_exc = None
+    for line in upload_lines:
+        submitted_cid = None
+        submit_started = False
+        uploader = video_uploader.VideoUploader(
+            pages=[page],
+            meta=meta,
+            credential=credential,
+            line=line,
+        )
+        uploader.add_event_listener("__ALL__", _log_upload_event)
+        print(f"[INFO] Upload line: {line.name}")
+        try:
+            result = sync(uploader.start())
+            print(f"[OK] Upload succeeded via line {line.name}.")
+            break
+        except Exception as exc:
+            if local_job is not None and local_job.pending.exists():
+                print("[WARN] 已发起投稿，未收到确定回执。请稍后重新选择原片核对，避免重复提交。")
+                return 1
+            if submit_started:
+                print("[WARN] 已开始提交稿件，回执未确认。请先在创作中心核对，避免重复投稿。")
+                return 1
+            print(f"[WARN] Upload failed on line {line.name}: {exc}")
+            last_exc = exc
+    if result is None:
+        print(f"[ERROR] Upload failed on all lines ({', '.join(l.name for l in upload_lines)}): {last_exc}")
         return 1
 
+    if local_job is not None:
+        local_job.save(result)
     if isinstance(result, dict):
         bvid = result.get("bvid")
         aid = result.get("aid")
         print(f"[OK] Upload completed. bvid={bvid} aid={aid}")
+        add_replay(template, credential, title, result, submitted_cid)
         alert.send_alert(
             "upload_complete",
             "Bilibili upload completed",

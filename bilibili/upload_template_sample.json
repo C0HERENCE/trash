@@ -14,5 +14,12 @@
   "lossless_music": false,
   "dolby": false,
   "watermark": false,
-  "delay_time": ""
+  "delay_time": "",
+  "replay_section": {
+    "enabled": false,
+    "mid": 0,
+    "season_id": 0,
+    "section_id": 0,
+    "title": ""
+  }
 }
