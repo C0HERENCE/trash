@@ -50,11 +50,11 @@
                         <h2>导出操作</h2>
                         <p>请在下方勾选需要导出的 B 站录像，默认选中最新一场，可多选。</p>
                         <p class='hint'>当前已勾选 {{ selectedKeys.length }} 场。</p>
-                        <button @click="runExport" :disabled="running || !selectedKeys.length || loggedIn === false">{{ running ? '正在导出...' : '导出所选录像' }}</button>
+                        <button @click="runExport" :disabled="running || qqBusy || !selectedKeys.length || loggedIn === false">{{ running ? '正在导出...' : '导出所选录像' }}</button>
                         <p class='hint'>将按照勾选顺序依次处理，每场的成品会落在 clips/LiveKey/ 目录中。</p>
                         <div v-if="statusLoading" class='alert'>正在检测登录状态...</div>
                         <div v-else-if="loggedIn === false" class='alert warn'>
-                            未检测到游戏账号登录，请回到运行本程序的终端窗口，按照提示使用微信扫码登录后点击
+                            未检测到游戏账号登录：可在下方使用 QQ 登录，或回到运行本程序的终端窗口按照提示使用微信扫码登录后点击“重新检测”
                             <button type="button" class='link-btn' @click="fetchStatus" :disabled="statusLoading">重新检测</button>
                         </div>
                         <div v-else-if="loggedIn === true" class='alert success'>
@@ -64,6 +64,14 @@
                         <div v-else class='alert warn'>
                             {{ statusError ? ('检测失败：' + statusError) : '无法确认登录状态，请检查后台窗口是否仍在运行。' }}
                             <button type="button" class='link-btn' @click="fetchStatus" :disabled="statusLoading">重试</button>
+                        </div>
+                        <div class='qq-login' style='margin-top:12px;padding-top:12px;border-top:1px dashed #ccc;'>
+                            <h3>账号登录</h3>
+                            <p class='hint'>当前账号：{{ accountName || '无' }}（{{ loginType === 'qq' ? 'QQ' : (loginType === 'wx' ? '微信' : '未登录') }}）。游戏角色绑定 QQ 的请用下面的 QQ 登录；微信扫码登录仍可在运行本程序的终端窗口完成。</p>
+                            <button type="button" @click="startQqLogin" :disabled="qqBusy || running">{{ qqBusy ? '等待扫码确认…' : '使用 QQ 登录' }}</button>
+                            <p v-if="qqBusy" class="hint">请在运行程序的电脑上查看终端二维码，使用手机 QQ 扫码确认。无需复制授权链接。</p>
+                            <div v-if="qqMsg" class='alert success' style='margin-top:8px;'>{{ qqMsg }}</div>
+                            <div v-if="qqErr" class='alert warn' style='margin-top:8px;'>{{ qqErr }}</div>
                         </div>
                         <pre style='white-space:pre-wrap;border:1px solid #ccc;padding:8px;margin-top:12px;'>{{ log }}</pre>
                     </div>
@@ -102,6 +110,11 @@
                     selectedKeys:[],
                     statusLoading:true,
                     statusError:'',
+                    accountName:'',
+                    loginType:'',
+                    qqBusy:false,
+                    qqMsg:'',
+                    qqErr:'',
                 };
             },
             mounted() { this.fetchStatus(); this.fetchReplays(); },
@@ -114,12 +127,30 @@
                         const data = await resp.json();
                         if (!resp.ok) throw new Error(data.detail || '获取登录状态失败');
                         this.loggedIn = !!data.logged_in;
+                        this.accountName = data.account || '';
+                        this.loginType = data.login_type || '';
                         this.statusError = '';
                     } catch (err) {
                         this.loggedIn = null;
                         this.statusError = err.message;
                     } finally {
                         this.statusLoading = false;
+                    }
+                },
+                async startQqLogin() {
+                    this.qqBusy = true;
+                    this.qqErr = '';
+                    this.qqMsg = '';
+                    try {
+                        const resp = await fetch('/api/qq/login', {method: 'POST'});
+                        const data = await resp.json();
+                        if (!resp.ok) throw new Error(data.detail || 'QQ 登录失败');
+                        this.qqMsg = 'QQ 登录成功。';
+                        await this.fetchStatus();
+                    } catch (err) {
+                        this.qqErr = err.message;
+                    } finally {
+                        this.qqBusy = false;
                     }
                 },
                 async runExport() {
@@ -130,7 +161,7 @@
                     if (this.loggedIn !== true) {
                         await this.fetchStatus();
                         if (this.loggedIn !== true) {
-                            this.log = '请先回到运行本程序的终端窗口扫码登录后再导出。';
+                            this.log = '请先在上方完成 QQ 登录，或回到运行本程序的终端窗口微信扫码登录后再导出。';
                             return;
                         }
                     }
@@ -233,16 +264,17 @@
                                     </div>
                                 </div>
                             </template>
-                            <em v-else>{{ loading ? '加载中...' : '暂无数据' }}</em>
+                            <em v-else>{{ loading ? '加载中...' : (errorMsg || '暂无数据') }}</em>
                         </div>
                     </div>
                 </main>
             `,
-            data() { return { battles:[], loading:false }; },
+            data() { return { battles:[], loading:false, errorMsg:'' }; },
             mounted() { this.fetchBattles(); },
             methods: {
                 async fetchBattles() {
                     this.loading = true;
+                    this.errorMsg = '';
                     try {
                         const resp = await fetch('/api/battles');
                         const data = await resp.json();
@@ -250,6 +282,7 @@
                         this.battles = data.battles || [];
                     } catch (err) {
                         this.battles = [];
+                        this.errorMsg = err.message;
                     } finally {
                         this.loading = false;
                     }

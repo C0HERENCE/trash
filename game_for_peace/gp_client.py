@@ -1,10 +1,18 @@
 import hashlib
+import re
 import time
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
 from game_for_peace.account import get_account_manager
 from game_for_peace.device_info import DeviceInfoManager
+
+# 和平营地（Android 包名 com.tencent.gamehelper.pg）在 QQ 互联登记的 APP_ID。
+QQ_APP_ID = "1105412664"
+QQ_AUTH_URL = "https://graph.qq.com/oauth2.0/authorize"
+QQ_REDIRECT_URI = "auth://www.qq.com"
+QQ_ME_URL = "https://graph.qq.com/oauth2.0/me"
 
 
 class GpRequestClient:
@@ -107,12 +115,91 @@ class GpRequestClient:
             raise RuntimeError("login failed")
         return data
 
+    # ------------------------------------------------------------------ QQ 登录
+    @staticmethod
+    def build_qq_auth_url(state, app_id=QQ_APP_ID):
+        """营地 Android 端走 QQ 互联 implicit 流程（response_type=token），回调 auth://www.qq.com。"""
+        if not app_id:
+            raise RuntimeError("未配置营地 QQ APP_ID（请填写 gp_client.QQ_APP_ID）")
+        params = {
+            "response_type": "token",
+            "client_id": app_id,
+            "redirect_uri": QQ_REDIRECT_URI,
+            "state": state,
+            "scope": "get_user_info",
+            # display=mobile 必须保留：营地 APP_ID 是移动应用，QQ 互联只在 mobile 模式下接受
+            # auth://www.qq.com 这个回调；去掉会被当作网站应用校验回调域，报 100010
+            # "redirect uri is illegal"。mobile 页在 PC 上是账号密码登录框，授权后回跳链接相同。
+            "display": "mobile",
+        }
+        return f"{QQ_AUTH_URL}?{urlencode(params)}"
+
+    @staticmethod
+    def parse_qq_redirect(text):
+        """仅处理本次扫码授权返回的回调。"""
+        uri = urlparse(text)
+        if uri._replace(query="", fragment="").geturl().rstrip("/") != QQ_REDIRECT_URI:
+            raise ValueError("QQ 授权回调地址不匹配")
+        fields = parse_qs("&".join((uri.query, uri.fragment)))
+        if not fields.get("access_token") or any(len(v) != 1 for v in fields.values()):
+            raise ValueError("QQ 授权回调无效")
+        return {k: v[0] for k, v in fields.items()}
+
+    def fetch_qq_openid(self, access_token):
+        resp = self.session.get(QQ_ME_URL, params={"access_token": access_token}, timeout=10)
+        if not resp.ok:
+            raise RuntimeError("获取 QQ 用户标识失败")
+        match = re.search(r'"openid"\s*:\s*"([^"]+)"', resp.text)
+        if not match:
+            raise RuntimeError("获取 QQ 用户标识失败")
+        return match.group(1)
+
+    def get_personal_auth_qq(self, openid, access_token):
+        """读取营地个人授权状态，网络异常时给出提示。"""
+        try:
+            resp = self._post("user/getpersonalauth", json_data={"accessToken": access_token, "loginType": "qqconnect", "openid": openid})
+            return resp.text
+        except requests.RequestException:
+            print("[WARN] QQ 授权信息查询失败。")
+            return None
+
+    def qq_login(self, openid, access_token, pay_token="", extra=None):
+        # 参数集与营地 Android 3.39.2 的 UserLoginScene.initQQParams 一致（jadx 反编译核对）：
+        # appId / loginType="qqconnect" / autoLogin / appOpenid / accessToken / payToken / lastLoginTime / lastGetRemarkTime。
+        form = self.device_manager.get_common_info()
+        form.update(
+            {
+                "appId": QQ_APP_ID,
+                "loginType": "qqconnect",
+                "autoLogin": "0",
+                "appOpenid": openid,
+                "accessToken": access_token,
+                "payToken": pay_token or "",
+                "lastLoginTime": "0",
+                "lastGetRemarkTime": "0",
+            }
+        )
+        for key in ("pf", "pfkey"):
+            if extra and extra.get(key):
+                form[key] = extra[key]
+        resp = self._post("user/login", data=form)
+        result = resp.json()
+        data = result.get("data")
+        if not data:
+            raise RuntimeError("QQ 登录失败，请重新扫码。")
+        return data
+
+    def _open_id(self):
+        """营地登录态里的 openId：微信登录返回 appOpenid；QQ(qqconnect) 登录没有该字段，openid 存在 uin 里。"""
+        info = self.account_manager.login_info or {}
+        return info.get("appOpenid") or info.get("uin") or ""
+
     def get_all_roles(self):
         info = self.account_manager.login_info
         form = self.device_manager.get_common_info()
         form.update(
             {
-                "openId": info["appOpenid"],
+                "openId": self._open_id(),
                 "gameOpenId": self.account_manager.game_open_id,
                 "gameId": self.account_manager.game_id,
                 "userId": info["userId"],
@@ -133,7 +220,7 @@ class GpRequestClient:
         form = self.device_manager.get_common_info()
         form.update(
             {
-                "openId": info["appOpenid"],
+                "openId": self._open_id(),
                 "gameOpenId": self.account_manager.game_open_id,
                 "gameId": self.account_manager.game_id,
                 "roleId": role_id or self._default_role_id(),
@@ -154,7 +241,7 @@ class GpRequestClient:
         form = self.device_manager.get_common_info()
         form.update(
             {
-                "openId": info["appOpenid"],
+                "openId": self._open_id(),
                 "gameOpenId": self.account_manager.game_open_id,
                 "gameId": self.account_manager.game_id,
                 "userId": info["userId"],
@@ -174,7 +261,7 @@ class GpRequestClient:
         form = self.device_manager.get_common_info()
         form.update(
             {
-                "openId": info["appOpenid"],
+                "openId": self._open_id(),
                 "page": page,
                 "pageSize": count,
                 "gameOpenId": self.account_manager.game_open_id,
@@ -199,7 +286,7 @@ class GpRequestClient:
         form = self.device_manager.get_common_info()
         form.update(
             {
-                "openId": info["appOpenid"],
+                "openId": self._open_id(),
                 "gameOpenId": self.account_manager.game_open_id,
                 "gameId": self.account_manager.game_id,
                 "roleId": role_id or self._default_role_id(),
@@ -224,7 +311,7 @@ class GpRequestClient:
                 "battleId": battleId,
                 "env": "",
                 "serverIndex": "5",
-                "openId": info["appOpenid"],
+                "openId": self._open_id(),
                 "gameId": self.account_manager.game_id
             }
         )

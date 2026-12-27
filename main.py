@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 from pathlib import Path
@@ -12,8 +13,10 @@ from fastapi.responses import HTMLResponse, FileResponse
 from auto_cut import get_wonderful_times, preprocess_wonderful
 from bilibili.bili_auth import ensure_cookie, BiliAuthError
 from bili_replay_min import init, get_replay_list, get_streams, cut_hls_segment, concat_mp4_segments
-from g4p_battles import g4p_login, is_g4p_logged_in
-from g4p_accounts import list_account_paths
+from g4p_battles import g4p_login, is_g4p_logged_in, qq_qr_login_flow
+from g4p_accounts import list_account_paths, make_account_path
+from game_for_peace.account import LOGIN_INFO_PATH, get_account_manager
+from game_for_peace.gp_client import GpRequestClient
 from tqdm import tqdm
 
 COOKIE_FILE = Path("cookie.txt")
@@ -248,6 +251,8 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None) 
 
     recent_battles = []
     account_paths = list_account_paths()
+    if not account_paths and is_g4p_logged_in(LOGIN_INFO_PATH):
+        account_paths = [LOGIN_INFO_PATH]
     if not account_paths:
         raise HighlightPipelineError("未找到 G4P 账号，请先在 g4p_accounts/ 中添加账号。")
     for account_path in account_paths:
@@ -382,17 +387,66 @@ async def index():
 
 
 
+_qq_login_lock = asyncio.Lock()
+
+
+def resolve_account_path():
+    """网页状态和战绩查询使用最近更新的账号，兼容旧版单账号文件。"""
+    logged_in = [path for path in list_account_paths() if is_g4p_logged_in(path)]
+    if logged_in:
+        return max(logged_in, key=lambda p: p.stat().st_mtime if p.exists() else 0)
+    if is_g4p_logged_in(LOGIN_INFO_PATH):
+        return LOGIN_INFO_PATH
+    return None
+
+
+def _account_login_type(account_path):
+    try:
+        account = get_account_manager(path=account_path)
+        return account.login_type if account.login_type in ("wx", "qq") else "wx"
+    except Exception:
+        return "wx"
+
+
 @app.get("/api/status")
 async def get_status():
     try:
-        account_paths = list_account_paths()
-        if not account_paths:
-            logged_in = False
-        else:
-            logged_in = any(is_g4p_logged_in(p) for p in account_paths)
+        account_path = resolve_account_path()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"检测登录状态失败：{exc}") from exc
-    return {"logged_in": bool(logged_in)}
+    return {
+        "logged_in": account_path is not None,
+        "account": account_path.stem if account_path else None,
+        "login_type": _account_login_type(account_path) if account_path else None,
+    }
+
+
+@app.post("/api/qq/login")
+async def qq_login(request: Request):
+    # 网页只负责发起操作，扫码确认留在运行程序的这台电脑上。
+    if (not request.client or request.client.host not in ("127.0.0.1", "::1")
+            or request.url.hostname not in ("127.0.0.1", "localhost", "::1")
+            or request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}"):
+        raise HTTPException(status_code=403, detail="请在本机打开页面后登录。")
+    if _qq_login_lock.locked():
+        raise HTTPException(status_code=409, detail="已有 QQ 扫码任务，请先完成或等待超时。")
+
+    def _work():
+        path = make_account_path("qq")
+        account = get_account_manager(path=path, login_type="qq")
+        if account.login_info and account.login_type != "qq":
+            raise HTTPException(status_code=409, detail="账号名 qq 已被占用，请通过账号管理器指定其他名称。")
+        qq_qr_login_flow(GpRequestClient(account), account)
+
+    async with _qq_login_lock:
+        try:
+            await run_in_threadpool(_work)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="QQ 登录未完成，请在本机终端核对后重试。") from exc
+    return {"ok": True}
+
 
 @app.post("/api/run")
 async def run_pipeline_api(request: Request):
@@ -417,7 +471,10 @@ async def run_pipeline_api(request: Request):
 @app.get("/api/battles")
 async def get_recent_battles():
     def _work():
-        g4p_client = g4p_login()
+        account_path = resolve_account_path()
+        if account_path is None:
+            raise HTTPException(status_code=401, detail="请先登录游戏账号，再查询战绩。")
+        g4p_client = g4p_login(account_path=account_path, interactive=False)
         roles = [i['roleId'] for i in g4p_client.account_manager.role_list]
         battles = []
         for roleId in roles:
@@ -426,8 +483,10 @@ async def get_recent_battles():
 
     try:
         return await run_in_threadpool(_work)
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"获取对局失败：{exc}") from exc
+        raise HTTPException(status_code=500, detail="获取对局失败，请检查账号登录状态。") from exc
 
 
 @app.get("/api/replays")
@@ -472,7 +531,7 @@ async def serve_clip(relative_path: str):
         raise HTTPException(status_code=400, detail="unsupported file type")
     return FileResponse(clip_path)
 if __name__ == "__main__":
-    host = os.getenv("HIGHLIGHT_HOST", "0.0.0.0")
+    host = os.getenv("HIGHLIGHT_HOST", "127.0.0.1")
     port = int(os.getenv("HIGHLIGHT_PORT", "8000"))
     visible_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     print(f"[INFO] 本地 Web 服务启动，浏览器访问 http://{visible_host}:{port} 点击按钮即可导出。")
