@@ -555,6 +555,21 @@ def do_cleanup():
     return 0
 
 
+def do_local_video():
+    try:
+        from local_video import choose_video, run
+        source = choose_video()
+        if not source:
+            print("[INFO] 已取消选择。")
+            return 0
+        return run(source, _load_template(), _upload_video_path)
+    except KeyboardInterrupt:
+        print("[INFO] 已停止本地视频任务。")
+    except Exception as exc:
+        print(f"[ERROR] 本地视频处理失败：{exc}")
+    return 1
+
+
 def _schedule_shutdown(delay_seconds: int = 180) -> None:
     minutes = max(1, int(round(delay_seconds / 60)))
     print(f"[INFO] Task completed. Scheduling shutdown in {minutes} minute(s).")
@@ -577,6 +592,7 @@ def main():
         print("  [7] All-in-one recent N replays")
         print("  [8] All-in-one recent N replays + auto shutdown (3 minutes)")
         print("  [9] Cleanup merged artifacts")
+        print("  [10] 本地视频（自动匹配营地战绩、剪辑并投稿 B 站）")
         print("  [0] Exit")
         choice = _prompt("Your choice", "0")
         if choice == "1":
@@ -605,6 +621,8 @@ def main():
             print("[WARN] Task failed. Shutdown skipped.")
         elif choice == "9":
             do_cleanup()
+        elif choice == "10":
+            do_local_video()
         elif choice == "0":
             return 0
         else:
