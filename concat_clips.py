@@ -386,12 +386,13 @@ def concat_video_copy_audio_reencode(ffmpeg: Path, list_file: Path, out_path: Pa
         "-c:v", "copy",
         "-c:a", "aac", "-b:a", "192k",
         "-ar", "48000",
-        "-af", "aresample=async=1:first_pts=0",
+        "-af", "aresample=async=1:first_pts=0:min_hard_comp=0.01",
         "-max_interleave_delta", "1M",
         "-movflags", "+faststart",
         str(out_path),
     ]
     run_check(cmd, "视频copy + 音频重编码（快且常有效）")
+
 
 def reencode_rebuild_pts_onepass(
     ffmpeg: Path,
@@ -482,7 +483,9 @@ def normalize_each_then_concat_copy(
 
     list_norm = work_dir / "_ffmpeg_concat_list_norm.txt"
     write_concat_list(list_norm, norm_files)
-    concat_copy(ffmpeg, list_norm, out_path)
+    # concat demuxer 对音频流的逐文件偏移会缓慢漂移（实测约 16ms/段，单向累积），
+    # 最终拼接视频保持 copy、音频重编码并用 async=1 拉合边界缝隙
+    concat_video_copy_audio_reencode(ffmpeg, list_norm, out_path)
     return out_path
 
 # ---------------------------
@@ -667,17 +670,11 @@ def main():
             else:
                 concat_video_copy_audio_reencode(ffmpeg, list_file, out_path)
 
-        elif strategy == "reencode":
-            # If clips mismatch, normalize each then concat copy; else one-pass concat demuxer reencode
-            all_v_equal = all(clips[i].v_sig == clips[0].v_sig for i in range(len(clips)))
-            all_a_equal = all(clips[i].a_sig == clips[0].a_sig for i in range(len(clips)))
-            if not (all_v_equal and all_a_equal):
-                normalize_each_then_concat_copy(ffmpeg, files, target_dir, target_fps, encoder, is_gpu_encoder, out_path)
-            else:
-                reencode_rebuild_pts_onepass(ffmpeg, list_file, out_path, target_fps, encoder, is_gpu_encoder)
-
-        elif strategy == "reencode_onepass":
-            reencode_rebuild_pts_onepass(ffmpeg, list_file, out_path, target_fps, encoder, is_gpu_encoder)
+        elif strategy in ("reencode", "reencode_onepass"):
+            # 逐段重编码再 concat copy：HLS copy 切出的片段带有每流不等长的隐藏负时间戳预滚
+            # （视频约 -1~-2s、音频约 -0.7s），一次性 concat 会在每个边界错位音频。
+            # 逐段独立重编码可洗掉预滚并使各段音视频时长严格一致。
+            normalize_each_then_concat_copy(ffmpeg, files, target_dir, target_fps, encoder, is_gpu_encoder, out_path)
 
         else:
             eprint("[Error] 未知策略：", strategy)

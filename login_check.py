@@ -12,6 +12,8 @@ def _show_message(title: str, message: str) -> None:
 
 
 def _refresh_login(client: GpRequestClient, account) -> bool:
+    if account.login_type == "qq":
+        return bool(client.get_all_roles())
     info = account.login_info or {}
     open_id = (
         info.get("_wx_code")
@@ -65,7 +67,7 @@ def main() -> int:
             _show_message("登录已更新", f"{label} 已刷新登录信息。")
             continue
 
-        print(f"[WARN] {label}: 未找到可用的 wx_code，改为扫码登录。")
+        print(f"[WARN] {label}: 登录状态无效，改为扫码登录。")
         try:
             login_flow(client, account)
         except Exception as exc:

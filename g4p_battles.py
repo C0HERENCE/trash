@@ -1,11 +1,22 @@
 import base64
+import html
+import io
+import random
+import re
+import secrets
+import sys
 import time
 from pathlib import Path
-from pyqrcode import QRCode
-import sys
+from urllib.parse import parse_qs, urlparse
 
+import requests
+from pyqrcode import QRCode
+
+from g4p_accounts import make_account_path
 from game_for_peace.account import get_account_manager
 from game_for_peace.gp_client import GpRequestClient
+
+QQ_ACCOUNT_NAME = "qq"
 
 try:
     b = u'\u2588\u2588'
@@ -85,6 +96,8 @@ def wait_for_open_id(client, uuid, timeout=120):
 
 
 def login_flow(client:GpRequestClient, account):
+    if account.login_type == "qq":
+        return qq_qr_login_flow(client, account)
     print("requesting wx sdk ticket...")
     ticket = client.request_wx_sdk_ticket()
     print("requesting qr code...")
@@ -103,12 +116,176 @@ def login_flow(client:GpRequestClient, account):
     return info
 
 
-def g4p_login(account_path=None):
-    account = get_account_manager(path=account_path)
+def qq_login_complete(client:GpRequestClient, account, params):
+    """用户扫码确认后完成营地登录。"""
+    access_token = params.get("access_token", "")
+    openid = params.get("openid") or client.fetch_qq_openid(access_token)
+    client.get_personal_auth_qq(openid, access_token)
+    info = client.qq_login(openid, access_token, pay_token=params.get("pay_token", ""), extra=params)
+    info["loginType"] = "qqconnect"  # 营地端的 QQ loginType 原值；AccountManager 读取时映射为 qq
+    account.save_login_info(info)
+    return info
+
+
+def _hash33(text):
+    """ptlogin2 的 ptqrtoken 算法：对 cookie qrsig 做 hash33。"""
+    value = 0
+    for ch in text:
+        value += (value << 5) + ord(ch)
+    return 2147483647 & value
+
+
+def _qr_matrix_from_png(png_bytes):
+    """把 ptqrshow 返回的二维码 PNG 还原成 pyqrcode.text(1) 风格的 '0'/'1' 文本（1 = 黑模块）。"""
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(png_bytes)).convert("L")
+    width, height = image.size
+    pixels = image.load()
+
+    xs, ys = [], []
+    for y in range(height):
+        for x in range(width):
+            if pixels[x, y] < 128:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        raise RuntimeError("二维码图片解析失败：没有找到黑色模块")
+    left, right, top, bottom = min(xs), max(xs), min(ys), max(ys)
+
+    # 左上角定位图案的顶边固定为 7 个模块宽，用它推算单个模块的像素数
+    run = 0
+    for x in range(left, right + 1):
+        if pixels[x, top] < 128:
+            run += 1
+        else:
+            break
+    if run < 7:
+        raise RuntimeError("二维码图片解析失败：定位图案异常")
+    module = max(1, round(run / 7))
+    count = round((right - left + 1) / module)
+    if (count - 21) % 4 != 0:
+        raise RuntimeError(f"二维码图片解析失败：模块数 {count} 不是合法 QR 尺寸")
+
+    lines = []
+    for row in range(count):
+        cy = top + int((row + 0.5) * module)
+        chars = []
+        for col in range(count):
+            cx = left + int((col + 0.5) * module)
+            chars.append("1" if pixels[cx, cy] < 128 else "0")
+        lines.append("".join(chars))
+    return lines
+
+
+def _pad_qr_lines(lines, quiet=2):
+    width = len(lines[0])
+    blank = "0" * (width + quiet * 2)
+    return [blank] * quiet + ["0" * quiet + line + "0" * quiet for line in lines] + [blank] * quiet
+
+
+def qq_qr_login_flow(client:GpRequestClient, account, timeout=180):
+    """终端里直接打印 QQ 扫码登录二维码（走 QQ 互联移动端授权页背后的 ptlogin2 扫码接口），
+    手机 QQ 扫码确认后自动完成营地登录。不需要浏览器，也不需要粘贴链接。"""
+    state = secrets.token_hex(8)
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"),
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    })
+
+    print("requesting qq login page...")
+    auth_url = client.build_qq_auth_url(state)
+    first = session.get(auth_url, timeout=15)
+    # 移动端授权页是一个中转壳，真正的登录页地址在脚本的 location.replace 里
+    match = re.search(r"(https://xui\.ptlogin2\.qq\.com/cgi-bin/xlogin\?[^\"'<>\\\s]+)", first.text)
+    xlogin_url = html.unescape(match.group(1)) if match else first.url
+    if "ptlogin2.qq.com" not in xlogin_url:
+        raise RuntimeError("没有拿到 QQ 登录页地址，请稍后重试")
+    session.get(xlogin_url, headers={"Referer": auth_url}, timeout=15)
+
+    query = parse_qs(urlparse(xlogin_url).query)
+    appid = query["appid"][0]
+    s_url = query["s_url"][0]
+    daid = query.get("daid", [""])[0]
+    pt_3rd_aid = query.get("pt_3rd_aid", [""])[0]
+
+    print("requesting qq qr code...")
+    show = session.get(
+        "https://xui.ptlogin2.qq.com/ssl/ptqrshow",
+        params={"s": 8, "e": 0, "appid": appid, "type": 0, "t": random.random(),
+                "u1": s_url, "daid": daid, "pt_3rd_aid": pt_3rd_aid},
+        headers={"Referer": xlogin_url},
+        timeout=15,
+    )
+    qrsig = session.cookies.get("qrsig")
+    if not qrsig or not show.content:
+        raise RuntimeError("获取 QQ 登录二维码失败，请稍后重试")
+
+    lines = _pad_qr_lines(_qr_matrix_from_png(show.content))
+    print(f"请用手机 QQ「扫一扫」扫描下面的二维码登录（{timeout // 60} 分钟内有效）：")
+    print_cmd_qr("\n".join(lines))
+    qr_path = Path(make_account_path(QQ_ACCOUNT_NAME).parent) / "qq_login_qr.png"
+    qr_path.write_bytes(show.content)
+    print(f"（终端二维码看不清时，可以打开图片扫码：{qr_path}）")
+
+    raw_query = urlparse(xlogin_url).query
+    h5sig = query.get("h5sig", [""])[0]
+    # pt_openlogin_data 传原始串，由 requests 做一次编码；预先 quote 会变成双重编码，服务端报 code 7 参数错误
+    openlogin_data = f"{raw_query}&pt_flex=1&loginfrom=&h5sig={h5sig}&loginty=3&"
+    aegis_uid = "-".join(filter(None, [
+        session.cookies.get("pt_serverip", ""),
+        session.cookies.get("pt_clientip", ""),
+        f"{random.randint(0, 9999):04d}",
+    ]))
+    poll_params = {
+        "u1": s_url, "from_ui": 1, "type": 1, "ptlang": 2052,
+        "ptqrtoken": _hash33(qrsig), "daid": daid, "aid": appid, "pt_3rd_aid": pt_3rd_aid,
+        "pt_openlogin_data": openlogin_data, "device": 2, "ptopt": 1, "pt_uistyle": 35,
+        "jsver": "526f1ebd", "aegis_uid": aegis_uid,
+    }
+    print("waiting for scan...")
+    end_time = time.time() + timeout
+    scanned = False
+    while time.time() < end_time:
+        poll_params["r"] = random.random()
+        poll = session.get("https://xui.ptlogin2.qq.com/ssl/ptqrlogin", params=poll_params,
+                           headers={"Referer": xlogin_url}, timeout=15)
+        parts = re.findall(r"'([^']*)'", poll.text)
+        code = parts[0] if parts else ""
+        if code == "0":
+            redirect_url = parts[2] if len(parts) > 2 else ""
+            nickname = parts[5] if len(parts) > 5 else ""
+            break
+        if code == "65":
+            raise RuntimeError("QQ 二维码已失效，请重新运行")
+        if code == "67" and not scanned:
+            scanned = True
+            print("scan detected. please confirm on your phone...")
+        time.sleep(2)
+    else:
+        raise RuntimeError("qq qr scan timed out")
+
+    print("qq scan confirmed. requesting auth...")
+    params = client.parse_qq_redirect(redirect_url)
+    if params.get("state") != state:
+        raise RuntimeError("QQ 授权结果与本次请求不匹配，请重新登录。")
+    info = qq_login_complete(client, account, params)
+    print(f"login success. info cached.{' (' + nickname + ')' if nickname else ''}")
+    return info
+
+
+def g4p_login(account_path=None, login_type=None, interactive=True):
+    account = get_account_manager(path=account_path, login_type=login_type)
     client = GpRequestClient(account)
     if not account.is_valid_login():
+        if not interactive:
+            raise RuntimeError("请先通过账号管理器登录游戏账号。")
         login_flow(client, account)
     roles = client.get_all_roles()
+    if not roles:
+        raise RuntimeError("role list empty")
     account.role_list = roles
     account.game_open_id = roles[0]['openid']
     return client
@@ -121,5 +298,8 @@ def is_g4p_logged_in(account_path=None) -> bool:
 
 
 if __name__ == "__main__":
-    g4p_login()
+    if len(sys.argv) > 1 and sys.argv[1] == "qq":
+        g4p_login(account_path=make_account_path(QQ_ACCOUNT_NAME), login_type="qq")
+    else:
+        g4p_login()
     print(" logged in")
