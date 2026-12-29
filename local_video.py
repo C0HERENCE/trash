@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -13,22 +14,27 @@ from bilibili_api import sync
 from bilibili import bili_login
 from bilibili.bili_auth import cookie_str_from_credential, load_credential
 from bilibili.replay_section import add_replay
+from clip_labels import CLOCK_LABELS, CLIP_MODES, LEGACY_REPLAY_SUFFIXES, REPLAY_SUFFIXES, format_time, write_timeline
 from g4p_accounts import list_account_paths, make_account_path
 from g4p_battles import g4p_login, login_flow
 from game_for_peace.account import get_account_manager
 from game_for_peace.gp_client import GpRequestClient
 from local_media import align_events, inspect_recording, match_by_intervals, render
-from main import _collect_recent_battles, _extract_wonderful_info
+from main import _collect_battles_in_windows, _collect_recent_battles, _extract_wonderful_info
+from super_settings import load_settings, super_suffix
+from ui_language import mode_name, tr
 
 
 def choose_video():
     try:
         from tkinter import filedialog
     except ImportError:
-        return input("请输入本地视频路径（回车取消）：").strip().strip('"')
+        return input(tr("Enter the local video path (press Enter to cancel): ",
+                        "请输入本地视频路径（直接回车取消）> ")).strip().strip('"')
     return filedialog.askopenfilename(
-        title="选择本地游戏录像（将自动剪辑并投稿 B 站）",
-        filetypes=[("视频文件", "*.mp4 *.mkv *.flv *.mov *.ts *.m4v"), ("所有文件", "*.*")])
+        title=tr("Select a game recording", "选择游戏录像"),
+        filetypes=[(tr("Video files", "视频文件"), "*.mp4 *.mkv *.flv *.mov *.ts *.m4v"),
+                   (tr("All files", "所有文件"), "*.*")])
 
 
 def _camp_client(path):
@@ -37,7 +43,8 @@ def _camp_client(path):
     except RuntimeError as exc:
         if str(exc) != "role list missing":
             raise
-        print(f"[INFO] {path.name} 的营地登录失效，请使用对应账号扫码。")
+        print(tr(f"[INFO] Camp sign-in expired for {path.name}. Scan the code with the matching account.",
+                 f"[提示] {path.name} 的营地登录已过期，请用对应账号扫码。"))
         account = get_account_manager(path=path)
         login_flow(GpRequestClient(account), account)
         return g4p_login(account_path=path)
@@ -50,14 +57,95 @@ def _survival(battle):
     return sum(int(x) * 60 ** i for i, x in enumerate(reversed(fields)))
 
 
-def camp_matches(rec):
+def _choose_manual_battle(candidates):
+    keys = [key for key, (_, _, battle) in candidates.items() if str(battle.get("killingCount")) != "0"]
+    keys.sort(key=lambda key: int(candidates[key][2]["startime"]), reverse=True)
+    if not keys:
+        raise ValueError(tr("No recent eliminations available for calibration. Check your Camp account and game modes.",
+                            "近期没有可用于校准的淘汰记录，请检查营地账号和玩法设置。"))
+    print(tr("\nSelect the Camp match with your first recorded elimination. Newest matches appear first.",
+             "\n请选择录像中首次淘汰所在的营地对局，最近的对局排在前面。"))
+    shown = 0
+    while True:
+        for key in keys[shown:shown + 20]:
+            _, role, battle = candidates[key]
+            shown += 1
+            start = datetime.fromtimestamp(int(battle["startime"]))
+            print(f"  [{shown}] {start:%Y-%m-%d %H:%M:%S}  {role['roleName']}  "
+                  f"{battle.get('modeDesc') or ''} {battle.get('mapDesc') or ''}  "
+                  f"{tr('Eliminations', '淘汰')} {battle.get('killingCount', '?')}  "
+                  f"{tr('Survival time', '存活时间')} {battle.get('survivalTime') or '-'}")
+        more = tr(", N for older matches", "，N 查看更早的对局") if shown < len(keys) else ""
+        while True:
+            choice = input(tr(f"Select match 1-{shown}{more}, or 0 to go back > ",
+                              f"输入对局序号 1-{shown}{more}，0 返回 > ")).strip().lower()
+            if choice in ("", "0"):
+                return None
+            if choice == "n" and shown < len(keys):
+                break
+            if choice.isdecimal() and 1 <= int(choice) <= shown:
+                return keys[int(choice) - 1]
+            print(tr("[WARN] Enter a match number from the list.", "[提示] 请输入列表中的对局序号。"))
+
+
+def _calibrate(rec, key, info):
+    # 对应画面累计数，先按整局淘汰排序，再应用真人或精彩镜头筛选。
+    kills = sorted(e["event_ts"] for e in info["events"] if e["type"] == "淘汰")
+    if not kills:
+        raise ValueError(tr("This match has no eliminations to use for calibration.", "本局没有可用于校准的淘汰记录。"))
+    print(tr(f"Video length {rec.duration:.3f} seconds. Total eliminations in this match {len(kills)}. "
+             "Bots count. Knockdowns do not. Press Enter to cancel.",
+             f"录像时长 {rec.duration:.3f} 秒。本局共 {len(kills)} 次淘汰，含人机，不计击倒。直接回车取消。"))
+    while True:
+        value = input(tr("Seconds from the start of the video to your first recorded elimination (e.g. 7.316) > ",
+                         "从录像开头算，第一次淘汰出现在第几秒（例如 7.316）> ")).strip()
+        if not value:
+            return False
+        try:
+            seconds = float(value)
+            if 0 <= seconds < rec.duration:
+                break
+        except ValueError:
+            pass
+        print(tr(f"[WARN] Enter a time in seconds, at least 0 and less than {rec.duration:g}.",
+                 f"[提示] 请输入大于等于 0 且小于 {rec.duration:g} 的秒数。"))
+    while True:
+        value = input(tr(f"Elimination number in this match (1-{len(kills)}). "
+                         "If the counter went from 4 to 5, enter 5 > ",
+                         f"这是本局第几次淘汰（1-{len(kills)}，计数从 4 变为 5 就填 5）> ")).strip()
+        if not value:
+            return False
+        if value.isdecimal() and 1 <= int(value) <= len(kills):
+            number = int(value)
+            break
+        print(tr("[WARN] Enter a valid elimination number for this match.", "[提示] 请输入本局有效的淘汰序号。"))
+    rec.start = round(kills[number - 1].timestamp() - seconds, 6)
+    rec.calibration = dict(role_id=key[0], battle_id=key[1], video_seconds=seconds, kill_number=number)
+    print(tr(f"[OK] Matched {seconds:g} seconds in the video to elimination #{number}. "
+             "This offset applies to the entire continuous recording.",
+             f"[成功] 录像第 {seconds:g} 秒对应本局第 {number} 次淘汰，整段连续录像将按此时间差剪辑。"))
+    return True
+
+
+def camp_matches(rec, *, settings=None):
+    manual = rec.clock == "手动校准"
     end = rec.start + rec.duration
     candidates = {}
     for path in list_account_paths() or [make_account_path("1")]:
         client = _camp_client(path)
         for role in client.account_manager.role_list:
             client.account_manager.game_open_id = role["openid"]
-            for battle in _collect_recent_battles(client, end + 10, role["roleId"]):
+            options = dict(include_team=settings["team"]["enabled"],
+                           include_classic=settings["classic"]["enabled"]) if settings else {}
+            if manual:
+                # 转存或中途开录的文件可能没有任何可信日期，直接按营地分页查找。
+                battles = _collect_battles_in_windows(client, [(0, time.time() + 10)], role["roleId"],
+                                                      page_count=5, **options)
+            else:
+                battles = _collect_recent_battles(client, end + 10, role["roleId"], **options)
+            for battle in battles:
+                if manual and "地铁" in str(battle.get("modeDesc")):
+                    continue
                 key = (str(role["roleId"]), str(battle["battleId"]))
                 candidates[key] = (client, role, battle)
 
@@ -69,79 +157,71 @@ def camp_matches(rec):
         client, role, battle = candidates[key]
         # 同一账号的不同区服可能有不同 openid，取回放前必须切回目标角色。
         client.account_manager.game_open_id = role["openid"]
-        print(f"[INFO] 核对 {role['roleName']}  {battle.get('playTime')}  "
-              f"{battle.get('mapDesc')}  {battle.get('killingCount')} 淘汰")
-        info = _extract_wonderful_info(client, battle, role["roleId"])
+        print(tr(f"[INFO] Checking role {role['roleId']} at {battle.get('playTime')}  "
+                 f"Eliminations {battle.get('killingCount')}",
+                 f"[提示] 正在核对角色 {role['roleId']} 的对局  {battle.get('playTime')}  "
+                 f"淘汰 {battle.get('killingCount')}"))
+        options = dict(settings=settings) if settings else {}
+        if manual:
+            options["precise"] = True
+        info = _extract_wonderful_info(client, battle, role["roleId"], **options)
         if not info:
-            raise ValueError("营地未返回该角色的回放事件，请稍后再试。")
+            raise ValueError(tr("Camp returned no replay events for this role. Try again later.",
+                                "营地未返回该角色的回放事件，请稍后重试。"))
         count = str(battle.get("killingCount", ""))
         if count.isdigit() and sum(e["type"] == "淘汰" for e in info["events"]) != int(count):
-            raise ValueError("营地战绩与回放淘汰数不一致，请稍后重新选择视频。")
+            raise ValueError(tr("The replay and Camp elimination counts differ. Select the video again later.",
+                                "回放中的淘汰数与营地战绩不符，请稍后重新选择录像。"))
         info.update(role=role["roleName"], battle_id=key[1],
                     result={k: battle.get(k) for k in ("modeDesc", "mapDesc", "teamRank",
                             "survivalTime", "killingCount", "damageAmount", "playTime")})
         details[key] = info
         return info
 
-    if rec.clock in ("文件时间估算", "视频创建时间"):
+    anchor = None
+    if manual:
+        anchor = _choose_manual_battle(candidates)
+        if anchor is None or not _calibrate(rec, anchor, detail(anchor)):
+            return []
+        end = rec.start + rec.duration
+    elif rec.clock in ("文件时间估算", "视频创建时间"):
         # 转存文件的修改时间可能与录制无关。用近期战绩检验画面中的淘汰序列。
         epochs = []
         for key, (_, _, battle) in candidates.items():
             count = str(battle.get("killingCount", ""))
-            if count.isdigit() and int(count) >= 5:
+            if not battle.get("_team") and count.isdigit() and int(count) >= 5:
                 epochs.extend(e["event_ts"].timestamp() for e in detail(key)["events"] if e["type"] == "淘汰")
         match_by_intervals(rec, epochs)
         end = rec.start + rec.duration
 
     matches = []
     for key, (_, _, battle) in candidates.items():
+        if anchor and key[0] != anchor[0]:
+            continue
         start = int(battle["startime"])
         finish = start + _survival(battle)
-        if start >= end or finish + 60 < rec.start:
+        if key != anchor and (start >= end or finish + 60 < rec.start):
             continue
         info = detail(key)
         if not any(rec.start <= e["event_ts"].timestamp() < end for e in info["events"]):
             continue
         if any(start < prev_end and prev_start < finish and who != key[0]
                for prev_start, prev_end, who, _ in matches):
-            raise ValueError("多个营地角色的对局时间重叠，无法确定录像对应的角色。")
+            raise ValueError(tr("Matches for multiple roles overlap. Cannot identify the recorded role.",
+                                "多个角色的对局时间重叠，无法确定录像中的角色。"))
         matches.append((start, finish, key[0], info))
     if not matches:
-        raise ValueError("录像时段没有可用的击倒或淘汰。请检查营地账号、战绩是否已生成和录像时间。")
+        if settings:
+            raise ValueError(tr("No Camp events matched this recording. Check your account, recording time and filters.",
+                                "没有匹配这段录像的营地事件，请检查账号、录制时间和筛选条件。"))
+        raise ValueError(tr("No matching knockdowns or eliminations. Check the Camp account, match availability and recording time.",
+                            "没有匹配的击倒或淘汰，请检查营地账号、录制时间和对局回放是否可用。"))
     return [m[-1] for m in sorted(matches, key=lambda m: m[0])]
 
 
-def _time(seconds):
-    minutes, ms = divmod(round(seconds * 1000), 60000)
-    return f"{minutes:02d}:{ms/1000:06.3f}"
-
-
-def _write_timeline(folder, rec, segments, matches):
-    lines = [rec.path.name, f"开录时间 {datetime.fromtimestamp(rec.start):%Y-%m-%d %H:%M:%S}（{rec.clock}）",
-             f"原片 {_time(rec.duration)}   成片 {_time(sum(s['duration'] for s in segments))}   共 {len(segments)} 段",
-             "", "淘汰时间对照（画面表示计数变化帧，营地表示按对局时间估算）",
-             "序号  原片       成片       营地时间            片段  定位  武器及对手"]
-    kills, downs = 0, 0
-    for n, seg in enumerate(segments, 1):
-        for e in seg["events"]:
-            if e["type"] == "击倒":
-                downs += 1
-                continue
-            kills += 1
-            original = e.get("hud_time", e["event_ts"].timestamp() - rec.start)
-            edited = seg["edited_start"] + original - seg["start"]
-            method = "画面" if "hud_time" in e else "营地"
-            target = "人机" if e.get("target_is_ai") else e.get("target") or "未知"
-            lines.append(f"{kills:02d}    {_time(original)}  {_time(edited)}  "
-                         f"{e['event_ts']:%m-%d %H:%M:%S}      {n:02d}    {method}  "
-                         f"{e.get('weapon') or '未知武器'}  {target}")
-    lines.insert(3, f"{len(matches)} 局   {kills} 次淘汰   {downs} 次击倒")
-    lines += ["", "片段  成片起点   原片区间                   文件"]
-    for n, seg in enumerate(segments, 1):
-        lines.append(f"{n:02d}    {_time(seg['edited_start'])}  {_time(seg['start'])} - "
-                     f"{_time(seg['end'])}      {seg['file']}")
-    (folder / "淘汰时间对照.txt").write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
-    print(f"[OK] {len(matches)} 局，{kills} 次淘汰，{downs} 次击倒。")
+def _write_timeline(folder, rec, segments, matches, *, mode="all"):
+    write_timeline(folder, segments, title=rec.path.name, start=rec.start, duration=rec.duration,
+                   clock=rec.clock, match_count=len(matches), mode=mode)
 
 
 def _sha256(path):
@@ -162,15 +242,31 @@ def _write(path, data):
     tmp.replace(path)
 
 
-def _output_folder(source, fingerprint):
-    folder = source.with_suffix("")
+def _output_folder(source, fingerprint, *, mode="all", settings=None, calibration=None):
+    # 都剪辑沿用旧目录，保留旧版成片和投稿回执。
+    stem = source.stem + (REPLAY_SUFFIXES["human"] if mode == "human" else "")
+    if mode == "super":
+        stem += super_suffix(settings or load_settings())
+    if calibration:
+        identity = json.dumps(calibration, sort_keys=True).encode("utf-8")
+        stem += "_manual_" + hashlib.sha256(identity).hexdigest()[:12]
+    elif mode == "human":
+        legacy_stem = source.stem + LEGACY_REPLAY_SUFFIXES["human"]
+        for name in (legacy_stem, f"{legacy_stem}_{fingerprint[:10]}"):
+            legacy = source.with_name(name)
+            if legacy.is_dir() and any(
+                _read(legacy / file).get("source_sha256") == fingerprint
+                for file in ("bilibili_receipt.json", "local_plan.json")
+            ):
+                return legacy
+    folder = source.with_name(stem)
     if not folder.exists():
         return folder
     receipt = _read(folder / "bilibili_receipt.json")
     known = _read(folder / "local_plan.json").get("source_sha256") or receipt.get("source_sha256")
     if known == fingerprint:
         return folder
-    if not known and receipt.get("bvid"):
+    if not calibration and mode == "all" and not known and receipt.get("bvid"):
         # 旧回执没有原片哈希。通过首段的绝对时间和相对切点核实场次，
         # 不能仅凭录制工具每天重复使用的文件名跳过新一局。
         segments = _read(folder / "check" / "plan.json").get("segments", [])
@@ -179,24 +275,33 @@ def _output_folder(source, fingerprint):
             recorded = int(first["file"].split("_")[1]) - first["start"]
             if abs(inspect_recording(source).start - recorded) < 2:
                 return folder
-    return source.with_name(f"{source.stem}_{fingerprint[:10]}")
+    return source.with_name(f"{stem}_{fingerprint[:10]}")
 
 
-def _prepare(source, folder, fingerprint):
-    rec = inspect_recording(source)
-    print(f"[INFO] {rec.clock}，{datetime.fromtimestamp(rec.start):%Y-%m-%d %H:%M:%S} 开始，"
-          f"时长 {_time(rec.duration)}。")
-    matches = camp_matches(rec)
-    segments = align_events(rec, matches)
+def _prepare(source, folder, fingerprint, *, mode="all", settings=None, manual_input=None):
+    options = dict(settings=settings) if settings else {}
+    if manual_input:
+        rec, matches = manual_input
+    else:
+        rec = inspect_recording(source)
+        matches = camp_matches(rec, **options)
+    print(f"{tr('[INFO]', '[提示]')} {tr(CLOCK_LABELS.get(rec.clock, rec.clock), rec.clock)} | "
+          f"{tr('Start', '开录时间')} {datetime.fromtimestamp(rec.start):%Y-%m-%d %H:%M:%S} | "
+          f"{tr('Duration', '时长')} {format_time(rec.duration)}")
+    segments = align_events(rec, matches, mode=mode, **options)
     with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".local_cut_") as temp:
         work = Path(temp) / "result"
         work.mkdir()
         merged = render(rec, segments, work)
-        _write_timeline(work, rec, segments, matches)
+        _write_timeline(work, rec, segments, matches, mode=mode)
         _write(work / "camp_events.json", matches)
-        plan = dict(source=source.name, source_sha256=fingerprint, start_time=rec.start, clock=rec.clock,
+        plan = dict(source=source.name, source_sha256=fingerprint, mode=mode, start_time=rec.start, clock=rec.clock,
                     duration=round(sum(s["duration"] for s in segments), 6),
                     segments=segments, sha256=_sha256(merged))
+        if settings:
+            plan["super_settings"] = settings
+        if manual_input:
+            plan["calibration"] = rec.calibration
         _write(work / "local_plan.json", plan)
         for name in ("audio.ffgraph", "input.ffconcat"):
             (work / name).unlink(missing_ok=True)
@@ -210,10 +315,11 @@ def _credential():
     if cred and cred.bili_jct and sync(cred.check_valid()):
         return cred
     if bili_login.main() != 0:
-        raise ValueError("B 站登录失败，成片已保留。重新选择同一视频可继续上传。")
+        raise ValueError(tr("Bilibili sign-in failed. The edited video was saved. Select the same source to resume.",
+                            "B 站登录失败，成片已保存。重新选择同一原片可继续投稿。"))
     cred = load_credential()
     if not cred or not cred.bili_jct:
-        raise ValueError("未取得 B 站投稿凭据。")
+        raise ValueError(tr("Missing Bilibili upload credentials.", "缺少 B 站投稿凭据。"))
     return cred
 
 
@@ -227,7 +333,8 @@ def _archives(cred, title):
     response.raise_for_status()
     payload = response.json()
     if payload.get("code") != 0 or "arc_audits" not in (payload.get("data") or {}):
-        raise ValueError("无法核对 B 站投稿记录，已保留成片，请稍后重试。")
+        raise ValueError(tr("Could not verify the Bilibili upload history. The edited video was saved. Try again later.",
+                            "无法核对 B 站投稿记录，成片已保存，请稍后重试。"))
     return [item for item in payload["data"]["arc_audits"] if item["Archive"]["title"] == title]
 
 
@@ -249,12 +356,14 @@ class LocalSubmission:
                 if cid and str(cid) in {str(c) for c in (item.get("cid_list") or [])}:
                     self.save(item["Archive"])
                     return False
-            raise ValueError("上次已发起提交，尚未查到回执。请核对创作中心，避免重复投稿。")
+            raise ValueError(tr("The last submission has no confirmed receipt. Check Creator Center before uploading again.",
+                                "上次投稿尚未收到确认回执，请先到创作中心核实，避免重复投稿。"))
         for item in rows:
             archive = item["Archive"]
             if abs(int(archive.get("duration") or 0) - self.plan["duration"]) <= 1:
-                print(f"[WARN] 创作中心已有同名、时长相近的稿件，已跳过投稿："
-                      f"https://www.bilibili.com/video/{archive['bvid']}/")
+                print(tr("[WARN] A video with the same title and similar duration already exists. Skipping upload. ",
+                         "[提示] 已有同名且时长相近的稿件，已跳过投稿。 ")
+                      + f"https://www.bilibili.com/video/{archive['bvid']}/")
                 return False
         return True
 
@@ -262,49 +371,80 @@ class LocalSubmission:
         # 只记录稿件 CID，不把凭据或完整请求写入本地文件。
         cid = data[0]["videos"][0]["cid"]
         with self.pending.open("x", encoding="utf-8") as f:
-            json.dump({"cid": cid, "title": self.title}, f, ensure_ascii=False)
+            json.dump({"cid": cid, "title": self.title, "mode": self.plan.get("mode", "all")}, f, ensure_ascii=False)
 
     def save(self, result):
         if not isinstance(result, dict) or not result.get("bvid") or not result.get("aid"):
-            raise ValueError("B 站没有返回完整稿件号，请核对创作中心。")
+            raise ValueError(tr("Bilibili returned an incomplete submission ID. Check Creator Center.",
+                                "B 站返回的稿件编号不完整，请到创作中心核实。"))
         url = f"https://www.bilibili.com/video/{result['bvid']}/"
         _write(self.receipt, dict(title=self.title, url=url, bvid=result["bvid"], aid=result["aid"],
-                                 cid=_read(self.pending).get("cid"), file="clips_all.mp4",
+                                 cid=_read(self.pending).get("cid"), file="clips_all.mp4", mode=self.plan.get("mode", "all"),
                                  source_sha256=self.plan["source_sha256"], sha256=self.plan["sha256"],
                                  submitted_at=datetime.now().astimezone().isoformat(timespec="seconds")))
         self.pending.unlink(missing_ok=True)
-        print(f"[OK] B 站已收稿：{url}")
+        print(tr(f"[OK] Bilibili accepted the submission: {url}", f"[成功] B 站已接收投稿。 {url}"))
 
 
-def run(source, template, upload):
+def run(source, template, upload, *, mode="all", manual=False):
+    if mode not in CLIP_MODES:
+        raise ValueError(tr("Invalid local clip mode.", "本地视频剪辑模式无效。"))
     source = Path(source).resolve(strict=True)
     if not source.is_file():
-        raise ValueError("请选择一个视频文件。")
+        raise ValueError(tr("Select a video file.", "请选择视频文件。"))
     if (source.name == "clips_all.mp4" or source.name.startswith("clip_")) and (
             (source.parent / "local_plan.json").exists() or (source.parent / "bilibili_receipt.json").exists()):
-        raise ValueError("当前目录是剪辑结果，请选择原始录像。")
+        raise ValueError(tr("This is an edited video. Select the original recording.",
+                            "所选视频已经剪辑过，请选择原始录像。"))
     stat = source.stat()
-    print(f"[INFO] 本地视频：{source}")
+    settings = load_settings() if mode == "super" else None
+    options = dict(settings=settings) if settings else {}
+    print(f"{tr('[INFO] Local video', '[提示] 本地录像')} {source} | {tr('Mode', '剪辑模式')} {mode_name(mode)}")
+    manual_input = None
+    calibration = None
+    if manual:
+        rec = inspect_recording(source, manual=True)
+        matches = camp_matches(rec, **options)
+        if not matches:
+            return 0
+        manual_input = (rec, matches)
+        calibration = rec.calibration
     fingerprint = _sha256(source)
-    folder = _output_folder(source, fingerprint)
+    folder = _output_folder(source, fingerprint, mode=mode, calibration=calibration, **options)
     plan = _read(folder / "local_plan.json")
     receipt = _read(folder / "bilibili_receipt.json")
+    if plan and plan.get("calibration") != calibration:
+        raise ValueError(tr("The saved video uses different calibration settings. Upload skipped.",
+                            "已有成片的校准信息与本次选择不符，已跳过投稿。"))
+    if settings and plan and (not plan.get("super_settings") or
+                              super_suffix(plan["super_settings"]) != super_suffix(settings)):
+        raise ValueError(tr("The saved video uses different epic shots settings. Upload skipped.",
+                            "已有成片的 epic shots 设置与本次选择不符，已跳过投稿。"))
+    for record in (plan, receipt, _read(folder / "submit_pending.json")):
+        if record and (record.get("mode", "all") != mode or record.get("source_sha256", fingerprint) != fingerprint):
+            raise ValueError(tr(f"Source or clip mode mismatch. To avoid an unintended upload, check {folder}",
+                                f"原片或剪辑模式不符，已停止投稿。请检查目录 {folder}"))
     if receipt.get("bvid"):
-        print(f"[INFO] 该录像已投稿，跳过重复上传：https://www.bilibili.com/video/{receipt['bvid']}/")
+        print(tr("[INFO] Already submitted. Skipping upload. ", "[提示] 已投稿，跳过重复上传。 ")
+              + f"https://www.bilibili.com/video/{receipt['bvid']}/")
         return 0
     if not template.get("tags") or not Path(template.get("cover_path") or "").is_file():
-        raise ValueError("请检查 bilibili/upload_template.json 中的封面和标签。")
+        raise ValueError(tr("Check the cover and tags in bilibili/upload_template.json.",
+                            "请检查 bilibili/upload_template.json 中的封面和标签。"))
     merged = folder / "clips_all.mp4"
     if not folder.exists():
-        plan = _prepare(source, folder, fingerprint)
+        plan = _prepare(source, folder, fingerprint, mode=mode, manual_input=manual_input, **options)
     elif (plan.get("source_sha256") == fingerprint and merged.is_file()
           and plan.get("sha256") == _sha256(merged)):
-        print("[INFO] 成片校验通过，继续上次未完成的投稿。")
+        print(tr("[INFO] Verified the edited video. Resuming the previous upload.",
+                 "[提示] 已核验成片，正在继续上次投稿。"))
     else:
-        raise ValueError(f"输出目录存在但内容不完整，为避免覆盖，请先检查 {folder}")
+        raise ValueError(tr(f"The output folder is incomplete. Check it before continuing: {folder}",
+                            f"输出目录中的文件不完整，请检查后再继续。 {folder}"))
     if source.stat().st_mtime_ns != stat.st_mtime_ns or source.stat().st_size != stat.st_size:
-        raise ValueError("录像仍在写入，已停止投稿。请在录制结束后重新选择。")
-    print(f"[OK] 成片：{merged}")
+        raise ValueError(tr("The recording is still in progress. Select it again when recording has finished.",
+                            "录像仍在录制，请在录制完成后重新选择。"))
+    print(tr(f"[OK] Edited video: {merged}", f"[成功] 成片已保存到 {merged}"))
     job = LocalSubmission(folder, plan)
     if not job.ready():
         # 只有通过 CID 找回了本次投稿的回执才能补加，不能仅凭同名同长度判断。

@@ -12,22 +12,16 @@ from urllib.parse import parse_qs, urlparse
 import requests
 from pyqrcode import QRCode
 
+from console_output import supports_qr_blocks
 from g4p_accounts import make_account_path
 from game_for_peace.account import get_account_manager
 from game_for_peace.gp_client import GpRequestClient
+from ui_language import tr
 
 QQ_ACCOUNT_NAME = "qq"
 
-try:
-    b = u'\u2588\u2588'
-    sys.stdout.write(b + '\r')
-    sys.stdout.flush()
-except UnicodeEncodeError:
-    BLOCK = 'MM'
-    USE_UNICODE_BLOCK = False
-else:
-    BLOCK = b
-    USE_UNICODE_BLOCK = True
+USE_UNICODE_BLOCK = supports_qr_blocks()
+BLOCK = "\u2588\u2588" if USE_UNICODE_BLOCK else "MM"
 
 def _compact_qr(qr_text):
     lines = [line for line in qr_text.splitlines() if line]
@@ -98,21 +92,21 @@ def wait_for_open_id(client, uuid, timeout=120):
 def login_flow(client:GpRequestClient, account):
     if account.login_type == "qq":
         return qq_qr_login_flow(client, account)
-    print("requesting wx sdk ticket...")
+    print(tr("requesting wx sdk ticket...", "正在获取微信登录票据…"))
     ticket = client.request_wx_sdk_ticket()
-    print("requesting qr code...")
+    print(tr("requesting qr code...", "正在获取登录二维码，请用微信扫码…"))
     qr_result = client.request_wx_login_qr_code(ticket)
     
     qr_content = f"https://open.weixin.qq.com/connect/confirm?uuid={qr_result['uuid']}"
     qrCode = QRCode(qr_content)
     print_cmd_qr(qrCode.text(1))
     open_id = wait_for_open_id(client, qr_result["uuid"])
-    print("wechat scan confirmed. requesting auth...")
+    print(tr("wechat scan confirmed. requesting auth...", "微信扫码已确认，正在请求授权…"))
     client.get_personal_auth(open_id)
     info = client.login(open_id)
     info["_wx_code"] = open_id
     account.save_login_info(info)
-    print("login success. info cached.")
+    print(tr("login success. info cached.", "营地登录成功，已保存登录信息。"))
     return info
 
 
@@ -195,7 +189,7 @@ def qq_qr_login_flow(client:GpRequestClient, account, timeout=180):
         "Accept-Language": "zh-CN,zh;q=0.9",
     })
 
-    print("requesting qq login page...")
+    print(tr("requesting qq login page...", "正在获取 QQ 登录页面…"))
     auth_url = client.build_qq_auth_url(state)
     first = session.get(auth_url, timeout=15)
     # 移动端授权页是一个中转壳，真正的登录页地址在脚本的 location.replace 里
@@ -211,7 +205,7 @@ def qq_qr_login_flow(client:GpRequestClient, account, timeout=180):
     daid = query.get("daid", [""])[0]
     pt_3rd_aid = query.get("pt_3rd_aid", [""])[0]
 
-    print("requesting qq qr code...")
+    print(tr("requesting qq qr code...", "正在获取 QQ 登录二维码…"))
     show = session.get(
         "https://xui.ptlogin2.qq.com/ssl/ptqrshow",
         params={"s": 8, "e": 0, "appid": appid, "type": 0, "t": random.random(),
@@ -224,11 +218,13 @@ def qq_qr_login_flow(client:GpRequestClient, account, timeout=180):
         raise RuntimeError("获取 QQ 登录二维码失败，请稍后重试")
 
     lines = _pad_qr_lines(_qr_matrix_from_png(show.content))
-    print(f"请用手机 QQ「扫一扫」扫描下面的二维码登录（{timeout // 60} 分钟内有效）：")
+    print(tr(f"Scan this code with QQ on your phone to sign in. It expires in {timeout // 60} minutes.",
+             f"请用手机 QQ 扫码登录，二维码在 {timeout // 60} 分钟内有效。"))
     print_cmd_qr("\n".join(lines))
     qr_path = Path(make_account_path(QQ_ACCOUNT_NAME).parent) / "qq_login_qr.png"
     qr_path.write_bytes(show.content)
-    print(f"（终端二维码看不清时，可以打开图片扫码：{qr_path}）")
+    print(tr(f"If the terminal code is hard to read, open this image: {qr_path}",
+             f"如果终端中的二维码不清晰，请打开图片 {qr_path}"))
 
     raw_query = urlparse(xlogin_url).query
     h5sig = query.get("h5sig", [""])[0]
@@ -245,7 +241,7 @@ def qq_qr_login_flow(client:GpRequestClient, account, timeout=180):
         "pt_openlogin_data": openlogin_data, "device": 2, "ptopt": 1, "pt_uistyle": 35,
         "jsver": "526f1ebd", "aegis_uid": aegis_uid,
     }
-    print("waiting for scan...")
+    print(tr("waiting for scan...", "等待扫码…"))
     end_time = time.time() + timeout
     scanned = False
     while time.time() < end_time:
@@ -262,17 +258,17 @@ def qq_qr_login_flow(client:GpRequestClient, account, timeout=180):
             raise RuntimeError("QQ 二维码已失效，请重新运行")
         if code == "67" and not scanned:
             scanned = True
-            print("scan detected. please confirm on your phone...")
+            print(tr("scan detected. please confirm on your phone...", "已扫码，请在手机上确认登录…"))
         time.sleep(2)
     else:
         raise RuntimeError("qq qr scan timed out")
 
-    print("qq scan confirmed. requesting auth...")
+    print(tr("qq scan confirmed. requesting auth...", "QQ 扫码已确认，正在请求授权…"))
     params = client.parse_qq_redirect(redirect_url)
     if params.get("state") != state:
         raise RuntimeError("QQ 授权结果与本次请求不匹配，请重新登录。")
     info = qq_login_complete(client, account, params)
-    print(f"login success. info cached.{' (' + nickname + ')' if nickname else ''}")
+    print(tr("login success. info cached.", "营地登录成功，已保存登录信息。") + (' (' + nickname + ')' if nickname else ''))
     return info
 
 
@@ -298,8 +294,10 @@ def is_g4p_logged_in(account_path=None) -> bool:
 
 
 if __name__ == "__main__":
+    from console_output import configure_output
+    configure_output()
     if len(sys.argv) > 1 and sys.argv[1] == "qq":
         g4p_login(account_path=make_account_path(QQ_ACCOUNT_NAME), login_type="qq")
     else:
         g4p_login()
-    print(" logged in")
+    print(tr(" logged in", " 已登录"))

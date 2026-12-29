@@ -8,6 +8,7 @@ from pathlib import Path
 
 import requests
 
+from ui_language import tr
 from .bili_auth import cookie_str_from_credential, load_credential
 
 
@@ -23,18 +24,18 @@ def _get(url, headers, **params):
     if url == BASE + "aid" and payload["code"] == -404:
         return None  # 稿件尚未加入合集
     if payload["code"] != 0:
-        raise ValueError(f"查询失败，B 站返回 {payload['code']}")
+        raise ValueError(f"Bilibili lookup failed with code {payload['code']}")
     return payload["data"]
 
 
 def _join(config, credential, title, aid, bvid, cid, check):
     if not credential or not credential.bili_jct or str(credential.dedeuserid) != str(config["mid"]):
-        raise ValueError("未登录指定投稿账号")
+        raise ValueError("Sign in to the configured Bilibili upload account.")
     if not re.fullmatch(r"回放\s*\d{4}年\d{1,2}月\d{1,2}日", title):
-        raise ValueError("标题不符合回放格式")
+        raise ValueError("The title does not match the replay title format.")
     datetime.strptime(title[2:].strip(), "%Y年%m月%d日")
     if not re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid) or aid <= 0 or cid <= 0:
-        raise ValueError("投稿回执缺少有效编号")
+        raise ValueError("The submission receipt is missing a valid ID.")
     section_id = int(config["section_id"])
     headers = {**HEADERS, "Cookie": cookie_str_from_credential(credential)}
 
@@ -43,16 +44,18 @@ def _join(config, credential, title, aid, bvid, cid, check):
         section = data["section"]
         if (section["id"] != section_id or section["seasonId"] != config["season_id"]
                 or section["title"] != config["title"]):
-            raise ValueError("合集或小节与模板不符")
+            raise ValueError("The collection or section does not match the template.")
         return any(ep["bvid"] == bvid and ep["aid"] == aid for ep in data["episodes"])
 
     if contains():
-        print(f"[OK] {bvid} 已在「{config['title']}」，跳过重复添加。")
+        print(tr(f"[OK] {bvid} already belongs to section {section_id}. Skipping duplicate entry.",
+                 f"[OK] {bvid} 已在合集小节 {section_id} 中，跳过重复添加。"))
         return
     if _get(BASE + "aid", headers, id=aid) is not None:
-        raise ValueError("稿件已有合集归属，未移动")
+        raise ValueError("This video already belongs to a collection and was left in place.")
     if check:
-        print(f"[INFO] {bvid} 可加入「{config['title']}」，仅检查，未写入。")
+        print(tr(f"[INFO] {bvid} can be added to section {section_id}. Check only. No changes made.",
+                 f"[INFO] {bvid} 可以加入合集小节 {section_id}。本次仅检查，未做更改。"))
         return
 
     # 与创作中心的普通单 P 投稿一致。响应不确定时只回读，不重复提交。
@@ -64,17 +67,18 @@ def _join(config, credential, title, aid, bvid, cid, check):
         response.raise_for_status()
         code = response.json()["code"]
     except (requests.RequestException, ValueError, KeyError, TypeError):
-        code = "未收到有效响应"
+        code = "no valid response"
     for delay in (0, 1, 3):
         if delay:
             time.sleep(delay)
         try:
             if contains():
-                print(f"[OK] 已核实 {bvid} 加入「{config['title']}」。")
+                print(tr(f"[OK] Verified that {bvid} was added to section {section_id}.",
+                         f"[OK] 已确认 {bvid} 加入合集小节 {section_id}。"))
                 return
         except requests.RequestException:
             continue
-    raise ValueError(f"未查到新增单集，添加接口返回 {code}")
+    raise ValueError(f"Could not verify the new episode. Bilibili returned {code}.")
 
 
 def add_replay(template, credential, title, result, cid, *, check=False):
@@ -89,32 +93,36 @@ def add_replay(template, credential, title, result, cid, *, check=False):
     except Exception as exc:
         # 网络异常的原始文本可能包含带 CSRF 的请求 URL。
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
-        print(f"[WARN] {bvid} 归集未确认：{reason}。请勿重新上传。")
+        print(tr(f"[WARN] Could not verify collection membership for {bvid}: {reason}. Do not upload again.",
+                 f"[WARN] 无法确认 {bvid} 是否已加入合集（{reason}）。请勿重复投稿。"))
         if not check and bvid:
-            print(fr"[INFO] 稍后仅补加合集：venv\Scripts\python.exe -m bilibili.replay_section {bvid}")
+            print(tr(fr"[INFO] Retry adding to the collection later with venv\Scripts\python.exe -m bilibili.replay_section {bvid}",
+                     fr"[INFO] 稍后可用此命令补加合集：venv\Scripts\python.exe -m bilibili.replay_section {bvid}"))
         return False
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bvid", help="已发布的回放 BV 号")
-    parser.add_argument("--check", action="store_true", help="只检查，不更改合集")
+    parser = argparse.ArgumentParser(description="Add a published replay to its configured Bilibili collection section.")
+    parser.add_argument("bvid", help="BV ID of a published replay")
+    parser.add_argument("--check", action="store_true", help="Check membership without changing the collection")
     args = parser.parse_args()
     template = json.loads(Path("bilibili/upload_template.json").read_text(encoding="utf-8"))
     config = template.get("replay_section") or {}
     if config.get("enabled") is not True:
-        parser.error("模板未启用回放归集")
+        parser.error("Replay collection updates are disabled in the template.")
     try:
         video = _get("https://api.bilibili.com/x/web-interface/view", HEADERS, bvid=args.bvid)
         if (video["bvid"] != args.bvid or video["owner"]["mid"] != config["mid"]
                 or len(video["pages"]) != 1):
-            parser.error("只能补加本账号的单 P 回放")
+            parser.error("Only single-part replays owned by this account are eligible.")
         ok = add_replay(template, load_credential(), video["title"], video,
                         video["pages"][0]["cid"], check=args.check)
         return 0 if ok else 1
     except (requests.RequestException, ValueError, TypeError, KeyError):
-        parser.error("无法核实稿件，请检查 BV 号及审核状态")
+        parser.error("Could not verify the submission. Check the BV ID and review status.")
 
 
 if __name__ == "__main__":
+    from console_output import configure_output
+    configure_output()
     raise SystemExit(main())

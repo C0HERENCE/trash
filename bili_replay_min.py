@@ -3,6 +3,7 @@ import tempfile
 import time
 from pathlib import Path
 import requests
+from ui_language import tr
 
 SESSION = requests.Session()
 COOKIES = {}
@@ -45,9 +46,10 @@ def _get_json(url, retries=REQUEST_RETRIES, timeout=REQUEST_TIMEOUT):
             last_exc = exc
             if attempt == retries:
                 break
-            print(f"[WARN] 请求 B 站接口失败，第 {attempt}/{retries} 次重试前等待 {REQUEST_RETRY_DELAY_SECONDS}s：{exc}")
+            print(tr(f"[WARN] Bilibili request failed on attempt {attempt}/{retries}. Retrying in {REQUEST_RETRY_DELAY_SECONDS}s. {exc}",
+                     f"[WARN] B 站请求失败（第 {attempt}/{retries} 次），{REQUEST_RETRY_DELAY_SECONDS} 秒后重试。{exc}"))
             time.sleep(REQUEST_RETRY_DELAY_SECONDS)
-    raise RuntimeError(f"B 站接口请求失败: {url} err={last_exc}")
+    raise RuntimeError(tr(f"Bilibili request failed: {url} err={last_exc}", f"B 站请求失败。{url} err={last_exc}"))
 
 def get_replay_list(page=1, page_size=20):
     url = f"https://api.live.bilibili.com/xlive/app-blink/v1/anchorVideo/AnchorGetReplayList?page={page}&page_size={page_size}"
@@ -72,10 +74,12 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
     out_path = Path(output_path)
     last_exc = None
     for attempt in range(1, FFMPEG_RETRIES + 1):
-        print(
-            f"[INFO] 开始导出片段 {clip_name} attempt={attempt}/{FFMPEG_RETRIES} "
-            f"start={start:.3f}s duration={duration:.3f}s timeout={timeout}s stall={stall_seconds}s"
-        )
+        print(tr(
+            f"[INFO] Exporting clip {clip_name} attempt={attempt}/{FFMPEG_RETRIES} "
+            f"start={start:.3f}s duration={duration:.3f}s timeout={timeout}s stall={stall_seconds}s",
+            f"[INFO] 正在导出片段 {clip_name}（第 {attempt}/{FFMPEG_RETRIES} 次）"
+            f"起点 {start:.3f} 秒，时长 {duration:.3f} 秒，超时 {timeout} 秒，停滞上限 {stall_seconds} 秒"
+        ))
         started_at = time.monotonic()
         proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -97,9 +101,11 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
                     last_size = size
                     last_grow = now
                 if now - started_at >= timeout:
-                    last_exc = RuntimeError(f"ffmpeg 裁剪超时（{timeout}s）")
+                    last_exc = RuntimeError(tr(f"FFmpeg clip export timed out after {timeout}s.",
+                                               f"ffmpeg 裁剪超时（{timeout}s）"))
                 elif now - last_grow >= stall_seconds:
-                    last_exc = RuntimeError(f"ffmpeg 输出停滞超过 {stall_seconds}s，提前重试")
+                    last_exc = RuntimeError(tr(f"No FFmpeg output for {stall_seconds}s. The stream may have stalled.",
+                                               f"ffmpeg 输出停滞超过 {stall_seconds}s，提前重试"))
                 else:
                     continue
                 proc.kill()
@@ -111,20 +117,24 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
                 raise
             if proc.returncode == 0:
                 elapsed = time.monotonic() - started_at
-                print(f"[INFO] 导出完成 {clip_name} elapsed={elapsed:.1f}s")
+                print(tr(f"[INFO] Exported {clip_name} elapsed={elapsed:.1f}s",
+                         f"[INFO] 已导出片段 {clip_name}，耗时 {elapsed:.1f} 秒。"))
                 return
-            last_exc = RuntimeError(f"ffmpeg 裁剪失败: {(stderr or '').strip()}")
+            last_exc = RuntimeError(tr(f"FFmpeg could not export the clip: {(stderr or '').strip()}",
+                                       f"ffmpeg 裁剪失败: {(stderr or '').strip()}"))
             break
         elapsed = time.monotonic() - started_at
         if attempt < FFMPEG_RETRIES:
-            print(f"[WARN] 导出失败 {clip_name} attempt={attempt}/{FFMPEG_RETRIES} elapsed={elapsed:.1f}s err={last_exc}")
+            print(tr(f"[WARN] Export failed for {clip_name} attempt={attempt}/{FFMPEG_RETRIES} elapsed={elapsed:.1f}s err={last_exc}",
+                     f"[WARN] 片段 {clip_name} 导出失败（第 {attempt}/{FFMPEG_RETRIES} 次），耗时 {elapsed:.1f} 秒。{last_exc}"))
             time.sleep(REQUEST_RETRY_DELAY_SECONDS)
     raise RuntimeError(str(last_exc))
 
 
 def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS):
     if not input_paths:
-        raise RuntimeError("没有可拼接的片段。")
+        raise RuntimeError(tr("No video segments to join.",
+                              "没有可拼接的片段。"))
     if len(input_paths) == 1:
         src = Path(input_paths[0]).resolve()
         dst = Path(output_path).resolve()
@@ -145,7 +155,7 @@ def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS
             "-f", "concat", "-safe", "0", "-i", str(list_path),
             "-c", "copy", "-movflags", "+faststart", output_path,
         ]
-        proc = subprocess.run(copy_args, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(copy_args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
         if proc.returncode == 0:
             return
 
@@ -155,9 +165,10 @@ def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS
             "-c:v", "libx264", "-preset", "veryfast",
             "-c:a", "aac", "-movflags", "+faststart", output_path,
         ]
-        proc = subprocess.run(fallback_args, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(fallback_args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
         if proc.returncode == 0:
             return
 
         stderr = (proc.stderr or "").strip()
-        raise RuntimeError(f"ffmpeg 拼接失败: {stderr}")
+        raise RuntimeError(tr(f"FFmpeg could not join the segments: {stderr}",
+                              f"ffmpeg 拼接失败: {stderr}"))
