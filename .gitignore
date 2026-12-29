@@ -9,6 +9,9 @@ bilibili/upload_template.json
 g4p_accounts/*.txt
 g4p_accounts/qq_login_qr.png
 alert_config.json
+super_settings.json
+clip_mode.json
+epic_shots_language.txt
 *.log
 bin/
 /*.jpg
@@ -28,5 +31,6 @@ local_plan.json
 bilibili_receipt.json
 submit_pending.json
 淘汰时间对照.txt
+highlight_timeline.txt
 input.ffconcat
 audio.ffgraph

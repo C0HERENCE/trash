@@ -12,11 +12,14 @@ from datetime import datetime
 from pathlib import Path
 
 from auto_cut import preprocess_wonderful
+from clip_labels import AFTER, BEFORE, CLIP_MODES, clip_filename
+from super_highlights import select_events
+from super_settings import load_settings
+from ui_language import tr
 
 BIN = Path(__file__).resolve().parent / "bin"
 PROBE = BIN / "ffprobe.exe"
 FFMPEG = BIN / "ffmpeg.exe"
-BEFORE, AFTER = 12, 5
 
 
 @dataclass
@@ -27,9 +30,10 @@ class Recording:
     audio: bool
     keys: list[float]
     decode_times: dict[float, float]
-    start: int
+    start: float
     clock: str
     origin: float = 0.0
+    calibration: dict | None = None
 
 
 def _probe(path):
@@ -40,7 +44,8 @@ def _probe(path):
                   and not s.get("disposition", {}).get("attached_pic")), None)
     audio = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
     if not video or float(data["format"].get("duration", 0)) <= 0:
-        raise ValueError(f"无法读取视频或时长，请确认录制已结束：{path.name}")
+        raise ValueError(tr(f"Cannot read the video or its duration. Check that recording has finished: {path.name}",
+                            f"无法读取视频或时长，请确认 {path.name} 已录制完成。"))
     return data["format"], video, audio
 
 
@@ -74,25 +79,28 @@ def _read_keys(path, stream, origin):
                     ts = int(capture[1])
                 stamps.append(ts / 1000 - t)
     if proc.returncode or not keys:
-        raise ValueError("未找到可用的关键帧，请检查原视频。")
+        raise ValueError(tr("No usable keyframes found. Check the source video.", "没有找到可用的关键帧，请检查原片。"))
     return keys, decode_times, stamps
 
 
 def _clock(path, fmt, video, duration, stamps):
     if len(stamps) >= 2:
         if max(stamps) - min(stamps) > 3:
-            raise ValueError("直播时间出现跳变，可能是断流或已经剪辑的文件。请选连续录制的原片。")
+            raise ValueError(tr("The stream timestamps are discontinuous. Select an unedited, continuous recording.",
+                                "录像时间戳不连续，请选择未剪辑的连续录像。"))
         return round(statistics.median(stamps)), "直播内嵌时间"
     sidecar = path.with_suffix(".timing.json")
     if sidecar.is_file():
         data = json.loads(sidecar.read_text(encoding="utf-8-sig"))
         if (data.get("file", path.name) != path.name or
                 abs(data.get("duration_ms", 0) / 1000 - duration) > 2):
-            raise ValueError("同名 timing.json 与视频不匹配，请确认录制文件。")
+            raise ValueError(tr("The timing.json file does not match this video. Check the source recording.",
+                                "时间索引文件 .timing.json 与录像不匹配，请检查原片。"))
         anchors = [(a["sei"] - a["ms"]) / 1000 for a in data.get("anchors", []) if a.get("sei")]
         if anchors:
             if max(anchors) - min(anchors) > 3:
-                raise ValueError("录制索引存在时间跳变，无法自动对齐。")
+                raise ValueError(tr("The recording time index has gaps. Automatic alignment failed.",
+                                    "录像时间索引不连续，无法自动校时。"))
             return round(statistics.median(anchors)), "录制时间索引"
         if data.get("origin_ms"):
             return round(data["origin_ms"] / 1000), "录制时间索引"
@@ -111,12 +119,12 @@ def _clock(path, fmt, video, duration, stamps):
     return round(start), "文件时间估算"
 
 
-def inspect_recording(path: Path) -> Recording:
+def inspect_recording(path: Path, *, manual=False) -> Recording:
     fmt, video, audio = _probe(path)
     duration = float(fmt["duration"])
     origin = float(fmt.get("start_time", 0))
     keys, dts, stamps = _read_keys(path, video["index"], origin)
-    start, kind = _clock(path, fmt, video, duration, stamps)
+    start, kind = (0, "手动校准") if manual else _clock(path, fmt, video, duration, stamps)
     return Recording(path, duration, video, bool(audio), keys, dts, start, kind, origin)
 
 
@@ -141,7 +149,8 @@ def _counter_frames(rec, left, right, native):
     times = [int(s) / 1e6 for s in re.findall(rb"\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:", result.stderr)]
     frame_size = 104 * 40
     if len(times) * frame_size != len(result.stdout):
-        raise ValueError("淘汰栏的帧数与时间戳不符。")
+        raise ValueError(tr("The elimination counter frame count does not match the timestamps.",
+                            "淘汰计数区域的画面帧数与时间戳数量不一致。"))
     raw = result.stdout.translate(bytes(int(x >= 166) for x in range(256)))
 
     def pixels(base, x, width):
@@ -191,19 +200,21 @@ def _unique_origin(markers, epochs):
 def match_by_intervals(rec, epochs):
     if len(epochs) < 5:
         return
-    print("[INFO] 正在用画面中的淘汰间隔核对录制时间…")
+    print(tr("[INFO] Checking recording time against the intervals between on-screen eliminations...",
+             "[提示] 正在根据画面中的淘汰间隔核对录制时间…"))
     for native in (False, True):
         markers = [t for t, _ in _counter_changes(rec, 0, None, native=native)]
         start = _unique_origin(markers, epochs)
         if start is not None:
             rec.start, rec.clock = start, "画面淘汰间隔"
-            print(f"[INFO] 对齐后的开录时间 {datetime.fromtimestamp(start):%Y-%m-%d %H:%M:%S}")
+            print(f"{tr('[INFO] Aligned start time', '[提示] 校准后的开录时间')} {datetime.fromtimestamp(start):%Y-%m-%d %H:%M:%S}")
             return
 
 
-def align_events(rec: Recording, matches: list[dict]) -> list[dict]:
+def _align_counter(rec, matches):
     """用营地时间缩小搜索范围，再对齐计数器。相同秒的淘汰各用一次画面变化。"""
-    events = sorted((e for m in matches for e in m["events"]), key=lambda e: e["event_ts"])
+    # 团竞使用另一种计分板，不能把普通模式的 HUD 识别结果套在团竞上。
+    events = sorted((e for m in matches if not m.get("team") for e in m["events"]), key=lambda e: e["event_ts"])
     timed = rec.clock in ("直播内嵌时间", "录制时间索引")
     radius = 2 if timed else 6
     groups = []
@@ -218,7 +229,7 @@ def align_events(rec: Recording, matches: list[dict]) -> list[dict]:
     native = False
     for index, group in enumerate(groups, 1):
         if index == 1 or index % 10 == 0 or index == len(groups):
-            print(f"[INFO] 核对画面中的淘汰计数 {index}/{len(groups)}")
+            print(f"{tr('[INFO] Checking the on-screen elimination counter', '[提示] 正在核对画面中的淘汰计数')} {index}/{len(groups)}")
         left, right = max(0, group[0][0] - radius), min(rec.duration, group[-1][0] + radius)
         changes = list(_counter_changes(rec, left, right, native=native))
         if len(changes) < len(group):
@@ -244,33 +255,68 @@ def align_events(rec: Recording, matches: list[dict]) -> list[dict]:
         for _, event, stamp in hits:
             event["hud_time"] = stamp
     count = sum(map(len, groups))
-    print(f"[INFO] 画面已核对 {len(hits)}/{count} 次淘汰，其余事件按营地时间定位。")
+    print(tr(f"[INFO] Verified {len(hits)}/{count} eliminations on screen. Other events use Camp timestamps.",
+             f"[提示] 已通过画面核实 {len(hits)}/{count} 次淘汰，其余事件使用营地时间。"))
+    if not timed and not count and any(m.get("team") for m in matches):
+        raise ValueError(tr("Team Deathmatch uses a different counter. Use manual calibration, embedded timestamps "
+                            "or a matching .timing.json file.",
+                            "团竞的计数方式不同。请手动校准，或使用录像内嵌时间戳或对应的 .timing.json 文件。"))
     if not timed and (not count or len(hits) < max(1, count * 0.6)):
-        raise ValueError("只有文件时间，画面与战绩未能可靠对齐。请选原片，或放回同名 .timing.json。")
+        raise ValueError(tr("File timestamps alone could not align the matches. Select the original video or restore "
+                            "its .timing.json file.",
+                            "仅凭文件时间无法对齐战绩，请选择原片或恢复对应的 .timing.json 文件。"))
     if count and not hits and rec.clock == "直播内嵌时间":
-        raise ValueError("淘汰计数与战绩没有一处吻合，请检查游戏画面、营地账号或录制时段。")
+        raise ValueError(tr("No counter changes matched the Camp events. Check the game footage, Camp account and recording time.",
+                            "画面中的淘汰计数变化与营地事件不符，请检查游戏画面、营地账号和录制时间。"))
 
-    # 复用原脚本的事件筛选及区间合并，不改动直播回放的处理方式。
-    spans, _ = preprocess_wonderful(matches, rec.start, rec.start + rec.duration,
-                                    pad_before=BEFORE, pad_after=AFTER)
+
+def align_events(rec: Recording, matches: list[dict], *, mode="all", settings=None) -> list[dict]:
+    if mode not in CLIP_MODES:
+        raise ValueError(tr("Invalid local clip mode.", "本地视频剪辑模式无效。"))
+    if mode == "super" and settings is None:
+        settings = load_settings()
+    if mode == "super":
+        matches = [m for m in matches if settings["team" if m.get("team") else "classic"]["enabled"]]
+    if rec.clock != "手动校准":
+        _align_counter(rec, matches)
+
+    # 淘汰计数包含人机。校时后才筛选，合并区间和最终切点必须使用同一批事件。
+    selected = []
+    for match in matches:
+        batch = [e for e in match["events"]
+                 if (mode != "human" or e.get("target_is_ai") is False)
+                 and 0 <= e["event_ts"].timestamp() - rec.start < rec.duration]
+        if mode == "super":
+            batch = select_events(batch, settings, team=match.get("team", False))
+        if batch:
+            selected.append({**match, "events": batch})
+    if not selected and mode == "human":
+        raise ValueError(tr("No knockdowns or eliminations of human players in this video. Upload skipped.",
+                            "这段录像中没有击倒或淘汰真人的记录，已跳过投稿。"))
+    spans, _ = preprocess_wonderful(selected, rec.start, rec.start + rec.duration,
+                                   pad_before=BEFORE, pad_after=AFTER, include_events=True)
     if not spans:
-        raise ValueError("这段录像内没有击倒或淘汰，已跳过投稿。")
-    return _segments(rec, spans, events)
+        if mode == "super":
+            raise ValueError(tr("No events matched your epic shots filters. Upload skipped. Adjust the rules in Settings.",
+                                "没有事件符合 epic shots 筛选条件，已跳过投稿。可在设置中调整规则。"))
+        raise ValueError(tr("No knockdowns or eliminations in this video. Upload skipped.",
+                            "这段录像中没有击倒或淘汰记录，已跳过投稿。"))
+    return _segments(rec, spans)
 
 
-def _segments(rec, spans, events):
+def _segments(rec, spans):
     segments = []
-    for start, length in spans:
-        end = start + length
-        batch = [e for e in events if start <= e["event_ts"].timestamp() - rec.start <= end]
+    for span in spans:
+        start, end, batch = span["start"], span["end"], span["events"]
         for e in batch:
             if "hud_time" in e:
-                start = min(start, max(0, e["hud_time"] - BEFORE))
-                end = max(end, min(rec.duration, e["hud_time"] + AFTER))
+                start = min(start, max(0, e["hud_time"] - e.get("pad_before", BEFORE)))
+                end = max(end, min(rec.duration, e["hud_time"] + e.get("pad_after", AFTER)))
         a = rec.keys[max(0, bisect.bisect_right(rec.keys, start) - 1)]
         idx = bisect.bisect_left(rec.keys, end)
         b = rec.keys[idx] if idx < len(rec.keys) else rec.duration
         if segments and a < segments[-1]["end"]:
+            segments[-1]["start"] = min(segments[-1]["start"], a)
             segments[-1]["end"] = max(segments[-1]["end"], b)
             segments[-1]["events"].extend(batch)
         else:
@@ -280,7 +326,7 @@ def _segments(rec, spans, events):
     cursor = 0
     for seg in segments:
         duration = round(seg["end"] - seg["start"], 6)
-        seg["file"] = f"clip_{int(rec.start + seg['start'])}_{round(duration)}.mp4"
+        seg["file"] = clip_filename(rec.start + seg["start"], duration, seg["events"])
         seg["edited_start"] = cursor
         seg["duration"] = duration
         cursor = round(cursor + duration, 6)
@@ -308,14 +354,15 @@ def _cut(rec, seg, path, copy_video):
     if (abs(float(video.get("duration", 0)) - duration) > (0.005 if copy_video else 0.08)
             or abs(float(video.get("start_time", 0))) > 0.01
             or rec.audio and (not audio or abs(float(audio.get("duration", 0)) - duration) > 0.25)):
-        raise ValueError(f"片段时长异常：{path.name}")
+        raise ValueError(tr(f"Unexpected clip duration: {path.name}", f"片段 {path.name} 的时长异常。"))
 
 
 def _merge(rec, segments, folder, target):
     listing = folder / "input.ffconcat"
     listing.write_text("ffconcat version 1.0\n" + "".join(
-        f"file '{s['file']}'\nduration {s['duration']:.6f}\n" for s in segments), encoding="ascii")
-    args = ["-copyts", "-f", "concat", "-auto_convert", "0", "-i", listing]
+        f"file '{s['file']}'\nduration {s['duration']:.6f}\n" for s in segments), encoding="utf-8")
+    # 清单仅包含上面生成的片段名。concat 默认只接受 ASCII 文件名。
+    args = ["-copyts", "-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", listing]
     if rec.audio:
         # 从原音轨按实际切点一次性重建音频，避免累计 AAC 前导帧与接缝爆音。
         ranges = []
@@ -346,21 +393,24 @@ def render(rec, segments, folder):
     for copy in modes:
         try:
             for i, seg in enumerate(segments, 1):
-                print(f"[INFO] 导出 {i}/{len(segments)}  {seg['file']}")
+                print(f"{tr('[INFO] Exporting', '[提示] 正在导出片段')} {i}/{len(segments)}  {seg['file']}")
                 _cut(rec, seg, folder / seg["file"], copy)
-            print(f"[INFO] 合并 {len(segments)} 段，共 {duration:.2f} 秒。")
+            print(tr(f"[INFO] Merging {len(segments)} clips ({duration:.2f} seconds).",
+                     f"[提示] 正在合并 {len(segments)} 个片段，共 {duration:.2f} 秒。"))
             _merge(rec, segments, folder, target)
             _, v, a = _probe(target)
             if (abs(float(v.get("duration", 0)) - duration) > 0.12
                     or abs(float(v.get("start_time", 0))) > 0.01
                     or (v["width"], v["height"]) != (rec.video["width"], rec.video["height"])
                     or rec.audio and (not a or abs(float(a.get("duration", 0)) - duration) > 0.1)):
-                raise ValueError("合并后音画时长或画面尺寸异常。")
-            print("[INFO] 完整解码检查中…")
+                raise ValueError(tr("Unexpected audio duration, video duration or frame size after merging.",
+                                    "合并后音频时长、视频时长或画面尺寸异常。"))
+            print(tr("[INFO] Decoding the full video to verify it...", "[提示] 正在解码整段成片，检查能否正常播放…"))
             _ffmpeg("-i", target, "-map", "0:v:0", "-map", "0:a:0?",
                     "-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-f", "null", "-")
             return target
         except (ValueError, subprocess.CalledProcessError):
             if not copy:
                 raise
-            print("[WARN] 无法无损拼接，改用 H.264 重新编码。")
+            print(tr("[WARN] Could not merge without re-encoding. Retrying with H.264.",
+                     "[提示] 无法直接合并片段，正在改用 H.264 重新编码。"))

@@ -6,6 +6,8 @@ import webbrowser
 from urllib.parse import parse_qs, urlparse
 
 import qrcode
+from console_output import supports_qr_blocks
+from ui_language import tr
 from bilibili_api import Credential, login_v2, sync, user
 from bilibili_api.utils.network import (
     HEADERS,
@@ -22,15 +24,6 @@ from bilibili.bili_auth import (
     load_credential,
     refresh_credential,
 )
-
-
-def _supports_unicode() -> bool:
-    try:
-        test = "\u2580\u2584\u2588"
-        print(test, end="\r")
-        return True
-    except UnicodeEncodeError:
-        return False
 
 
 def _render_half_block(matrix) -> str:
@@ -59,11 +52,11 @@ def _print_qr(link: str) -> None:
     qr.add_data(link)
     qr.make(fit=True)
     matrix = qr.get_matrix()
-    if _supports_unicode():
+    if supports_qr_blocks():
         print(_render_half_block(matrix))
     else:
         for row in matrix:
-            print("".join("██" if cell else "  " for cell in row))
+            print("".join("##" if cell else "  " for cell in row))
 
 
 def _open_qr_image(qr_login: login_v2.QrCodeLogin) -> None:
@@ -125,7 +118,7 @@ def _qr_login(no_open: bool) -> Credential:
 
     link = getattr(qr_login, "_QrCodeLogin__qr_link", "")
     if link:
-        print("[INFO] Scan the QR code with Bilibili app to login.")
+        print(tr("[INFO] Scan the QR code with Bilibili app to login.", "[INFO] 请用哔哩哔哩客户端扫码登录。"))
         _print_qr(link)
         if not no_open:
             try:
@@ -133,7 +126,7 @@ def _qr_login(no_open: bool) -> Credential:
             except Exception:
                 _open_qr_image(qr_login)
     else:
-        print("[INFO] Scan the QR code with Bilibili app to login.")
+        print(tr("[INFO] Scan the QR code with Bilibili app to login.", "[INFO] 请用哔哩哔哩客户端扫码登录。"))
         print(qr_login.get_qrcode_terminal())
         if not no_open:
             _open_qr_image(qr_login)
@@ -196,7 +189,7 @@ def _print_profile(credential: Credential) -> None:
     try:
         info = sync(user.get_self_info(credential))
     except Exception:
-        print("[WARN] Unable to fetch user profile info.")
+        print(tr("[WARN] Unable to fetch user profile info.", "[WARN] 无法获取用户资料。"))
         return
 
     uid = None
@@ -209,25 +202,25 @@ def _print_profile(credential: Credential) -> None:
             name = name or info["data"].get("name") or info["data"].get("uname")
 
     if name:
-        print(f"[INFO] User: {name}")
+        print(tr(f"[INFO] User: {name}", f"[INFO] 用户名：{name}"))
     if uid:
-        print(f"[INFO] UID: {uid}")
+        print(tr(f"[INFO] UID: {uid}", f"[INFO] 用户 UID：{uid}"))
 
     try:
         coins = sync(user.get_self_coins(credential))
-        print(f"[INFO] Coins: {coins}")
+        print(tr(f"[INFO] Coins: {coins}", f"[INFO] 硬币余额：{coins}"))
     except Exception:
-        print("[WARN] Unable to fetch coin info.")
+        print(tr("[WARN] Unable to fetch coin info.", "[WARN] 无法获取硬币余额。"))
 
     if not uid:
-        print("[WARN] Unable to fetch recent videos (missing UID).")
+        print(tr("[WARN] Unable to fetch recent videos (missing UID).", "[WARN] 缺少用户 UID，无法获取近期投稿。"))
         return
 
     try:
         u = user.User(int(uid), credential=credential)
         videos = _extract_videos(sync(u.get_videos(ps=5)))
         if videos:
-            print("[INFO] Recent videos:")
+            print(tr("[INFO] Recent videos:", "[INFO] 近期投稿"))
             for v in videos:
                 title = v.get("title") or "Untitled"
                 like = None
@@ -235,12 +228,12 @@ def _print_profile(credential: Credential) -> None:
                     like = v["stat"].get("like")
                 if like is None:
                     like = v.get("like") or v.get("likes")
-                suffix = f" (likes: {like})" if like is not None else ""
+                suffix = tr(f" (likes: {like})", f"（{like} 个赞）") if like is not None else ""
                 print(f"  - {title}{suffix}")
         else:
-            print("[INFO] Recent videos: none")
+            print(tr("[INFO] Recent videos: none", "[INFO] 暂无近期投稿。"))
     except Exception:
-        print("[WARN] Unable to fetch recent videos.")
+        print(tr("[WARN] Unable to fetch recent videos.", "[WARN] 无法获取近期投稿。"))
 
 
 def main() -> int:
@@ -257,24 +250,29 @@ def main() -> int:
                 save_credential(credential)
                 cookie_str = cookie_str_from_credential(credential)
                 write_cookie_file(cookie_str)
-                print(f"[OK] Refreshed login. Updated {BILI_LOGIN_INFO}.")
+                print(tr(f"[OK] Refreshed login. Updated {BILI_LOGIN_INFO}.",
+                         f"[OK] 已刷新登录状态并更新 {BILI_LOGIN_INFO}。"))
                 _print_profile(credential)
                 return 0
-            print(f"[WARN] Refresh failed ({err}), switching to QR login.")
+            print(tr(f"[WARN] Refresh failed ({err}), switching to QR login.",
+                     f"[WARN] 刷新登录状态失败（{err}），改用扫码登录。"))
 
     try:
         credential = _qr_login(args.no_open)
     except Exception as exc:
-        print(f"[ERROR] QR login failed: {exc}")
+        print(tr(f"[ERROR] QR login failed: {exc}", f"[ERROR] 扫码登录失败：{exc}"))
         return 1
 
     save_credential(credential)
     cookie_str = cookie_str_from_credential(credential)
     write_cookie_file(cookie_str)
-    print(f"[OK] Login success. Updated {BILI_LOGIN_INFO} and cookie.txt.")
+    print(tr(f"[OK] Login success. Updated {BILI_LOGIN_INFO} and cookie.txt.",
+             f"[OK] B 站登录成功，已更新 {BILI_LOGIN_INFO} 和 cookie.txt。"))
     _print_profile(credential)
     return 0
 
 
 if __name__ == "__main__":
+    from console_output import configure_output
+    configure_output()
     raise SystemExit(main())

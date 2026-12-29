@@ -33,16 +33,25 @@ class LocalVideoTests(unittest.TestCase):
         for i, name in enumerate(functions, 1):
             actions = {func: Mock(return_value=0) for func in functions}
             with self.subTest(i=i), patch.multiple(menu, **actions), \
+                    patch.object(menu, "CLIP_MODE_PATH", self.folder / "mode.json"), \
                     patch.object(menu, "_prompt", side_effect=[str(i), "0"]), \
                     patch.object(menu, "_schedule_shutdown") as shutdown:
                 self.assertEqual(menu.main(), 0)
-                actions[name].assert_called_once_with()
+                if i in (2, 5, 6, 7, 8, 10):
+                    actions[name].assert_called_once_with("all")
+                else:
+                    actions[name].assert_called_once_with()
                 self.assertEqual(sum(action.call_count for action in actions.values()), 1)
-                self.assertEqual(shutdown.called, i in (6, 8))
+                if i in (6, 8):
+                    shutdown.assert_called_once_with(180)
+                else:
+                    shutdown.assert_not_called()
 
     def test_cancel(self):
-        with patch("tkinter.filedialog.askopenfilename", return_value=""), patch.object(local, "run") as run:
-            self.assertEqual(menu.do_local_video(), 0)
+        with patch("tkinter.filedialog.askopenfilename", return_value=""), patch.object(local, "run") as run, \
+                patch.object(menu, "_prompt") as prompt:
+            self.assertEqual(menu.do_local_video("all"), 0)
+            prompt.assert_not_called()
             run.assert_not_called()
 
     def test_clock_priority_and_discontinuity(self):
@@ -100,7 +109,67 @@ class LocalVideoTests(unittest.TestCase):
             self.assertEqual(len(local.camp_matches(rec)), 1)
             fetch.assert_called_once_with(client, rec.start + rec.duration + 10, 2)
             self.assertEqual(client.account_manager.game_open_id, "second")
-            extract.assert_called_once()
+            extract.assert_called_once_with(client, battle, 2)
+
+    def test_mode_isolates_old_receipt_and_verified_upload(self):
+        key = local._sha256(self.source)
+        old = self.source.with_suffix("")
+        old.mkdir()
+        local._write(old / "bilibili_receipt.json", dict(source_sha256=key, bvid="old"))
+        human = local._output_folder(self.source, key, mode="human")
+        self.assertNotEqual(human, old)
+        human.mkdir()
+        merged = human / "clips_all.mp4"
+        merged.write_bytes(b"human cut")
+        plan = dict(self.plan, mode="human", source_sha256=key, sha256=local._sha256(merged))
+        local._write(human / "local_plan.json", plan)
+        upload = Mock(return_value=0)
+        template = dict(cover_path=str(self.source), tags=["FPS"])
+        with patch.object(local, "_credential", return_value=object()), \
+                patch.object(local, "_archives", return_value=[]), patch.object(local, "_prepare") as prepare:
+            self.assertEqual(local.run(self.source, template, upload, mode="human"), 0)
+            upload.assert_called_once()
+            self.assertEqual(upload.call_args.args[0], merged)
+            job = upload.call_args.kwargs["local_job"]
+            job.before_submit([dict(videos=[dict(cid=101)])])
+            self.assertEqual(local._read(job.pending)["mode"], "human")
+            self.assertEqual(local.run(self.source, template, upload, mode="all"), 0)
+            self.assertTrue(job.pending.exists())
+            job.save(dict(bvid="human", aid=42))
+            self.assertEqual(local._read(job.receipt)["mode"], "human")
+            self.assertEqual(local._read(old / "bilibili_receipt.json")["bvid"], "old")
+            self.assertEqual(local.run(self.source, template, upload, mode="human"), 0)
+            upload.assert_called_once()
+            prepare.assert_not_called()
+
+    def test_cross_mode_cache_is_not_reused(self):
+        key = local._sha256(self.source)
+        for mode in ("all", "human"):
+            local._output_folder(self.source, key, mode=mode).mkdir()
+        old = local._output_folder(self.source, key)
+        human = local._output_folder(self.source, key, mode="human")
+        self.assertNotEqual(old, human)
+        self.assertIn(key[:10], human.name)
+        human.mkdir()
+        local._write(human / "local_plan.json", dict(self.plan, source_sha256=key, mode="human"))
+        local._write(human / "submit_pending.json", dict(cid=11, mode="all"))
+        with patch.object(local, "_credential") as cred, self.assertRaisesRegex(ValueError, "mode"):
+            local.run(self.source, {}, Mock(), mode="human")
+        cred.assert_not_called()
+
+    def test_no_human_event_stops_before_render_or_submission(self):
+        rec = media.Recording(self.source, 90, {}, False, [0], {}, 1700000000, "录制时间索引")
+        events = [dict(type="击倒", target_is_ai=True, event_ts=datetime.fromtimestamp(rec.start+12))]
+        upload = Mock()
+        with patch.object(local, "inspect_recording", return_value=rec), \
+                patch.object(local, "camp_matches", return_value=[dict(events=events)]), \
+                patch.object(local, "render") as render, patch.object(local, "_credential") as cred, \
+                self.assertRaisesRegex(ValueError, "human players"):
+            local.run(self.source, dict(cover_path=str(self.source), tags=["FPS"]), upload, mode="human")
+        render.assert_not_called()
+        cred.assert_not_called()
+        upload.assert_not_called()
+        self.assertFalse(local._output_folder(self.source, local._sha256(self.source), mode="human").exists())
 
     def test_match_without_wall_clock_rejects_ambiguous_games(self):
         markers = [14, 23, 75, 128, 282, 345, 687]
@@ -116,7 +185,7 @@ class LocalVideoTests(unittest.TestCase):
                 patch.object(local, "list_account_paths", return_value=["test"]), \
                 patch.object(local, "_camp_client", return_value=SimpleNamespace(
                     account_manager=SimpleNamespace(role_list=[]))), \
-                self.assertRaisesRegex(ValueError, "没有可用"):
+                self.assertRaisesRegex(ValueError, "No matching"):
             local.run(self.source, dict(cover_path=self.source, tags=["FPS"]), upload)
         upload.assert_not_called()
         self.assertFalse(self.source.with_suffix("").exists())
@@ -129,7 +198,7 @@ class LocalVideoTests(unittest.TestCase):
         job = self.job()
         job.before_submit([dict(videos=[dict(cid=101)])])
         other = {"Archive": dict(aid=2, bvid="other", duration=45), "cid_list": [102]}
-        with patch.object(local, "_archives", return_value=[other]), self.assertRaisesRegex(ValueError, "回执"):
+        with patch.object(local, "_archives", return_value=[other]), self.assertRaisesRegex(ValueError, "receipt"):
             job.ready()
         row = {"Archive": dict(aid=1, bvid="test", duration=45), "cid_list": [101]}
         with patch.object(local, "_archives", return_value=[other, row]):
@@ -162,7 +231,7 @@ class LocalVideoTests(unittest.TestCase):
             self.assertEqual(upload.call_args.args[0], merged)
             self.assertEqual(upload.call_args.kwargs["replay_start_time"], self.plan["start_time"])
             merged.write_bytes(b"corrupt")
-            with self.assertRaisesRegex(ValueError, "不完整"):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
                 local.run(self.source, template, upload)
             upload.assert_called_once()
             prepare.assert_not_called()
