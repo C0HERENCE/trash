@@ -1,5 +1,5 @@
 import subprocess
-import tempfile
+import shutil
 import time
 from pathlib import Path
 import requests
@@ -65,7 +65,7 @@ def get_streams(live_info):
     return data["data"]["list"]
 
 def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEOUT_SECONDS, stall_seconds=FFMPEG_STALL_SECONDS):
-    args = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
+    args = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
     args += ["-rw_timeout", str(FFMPEG_RW_TIMEOUT_US)]
     args += ["-ss", str(start), "-i", m3u8_url, "-t", str(duration)]
     args += ["-c", "copy", "-movflags", "+faststart"]
@@ -84,6 +84,7 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
         proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="ignore",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         # 等待时也要排空 stderr，否则 FFmpeg 可能因管道写满而停滞。
         last_size = -1
@@ -139,36 +140,12 @@ def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS
         src = Path(input_paths[0]).resolve()
         dst = Path(output_path).resolve()
         if src != dst:
-            dst.write_bytes(src.read_bytes())
+            shutil.copyfile(src, dst)
         return
 
-    output_path = str(Path(output_path).resolve())
-    with tempfile.TemporaryDirectory(prefix="bili_concat_") as tmp_dir:
-        list_path = Path(tmp_dir) / "concat_list.txt"
-        list_path.write_text(
-            "\n".join(f"file '{Path(p).resolve().as_posix()}'" for p in input_paths),
-            encoding="utf-8",
-        )
-
-        copy_args = [
-            FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", str(list_path),
-            "-c", "copy", "-movflags", "+faststart", output_path,
-        ]
-        proc = subprocess.run(copy_args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
-        if proc.returncode == 0:
-            return
-
-        fallback_args = [
-            FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", str(list_path),
-            "-c:v", "libx264", "-preset", "veryfast",
-            "-c:a", "aac", "-movflags", "+faststart", output_path,
-        ]
-        proc = subprocess.run(fallback_args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
-        if proc.returncode == 0:
-            return
-
-        stderr = (proc.stderr or "").strip()
-        raise RuntimeError(tr(f"FFmpeg could not join the segments: {stderr}",
-                              f"ffmpeg 拼接失败: {stderr}"))
+    # 一个片段也可能跨越几段 HLS 码流，此处同样要消除各段的隐藏预滚。
+    from sync_merge import merge_synced
+    ffmpeg = Path(shutil.which(str(FFMPEG)) or FFMPEG).resolve()
+    ffprobe = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
+    merge_synced([Path(p) for p in input_paths], Path(output_path), ffmpeg=ffmpeg,
+                 ffprobe=ffprobe, timeout=timeout)

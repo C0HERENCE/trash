@@ -12,6 +12,16 @@ alert_config.json
 super_settings.json
 clip_mode.json
 epic_shots_language.txt
+desktop_accounts.json
+desktop_settings.json
+camp_matches/
+clip_index.json
+视频简介.txt
+clips_all*.timeline.json
+/.bili-qr-*/
+/G4P Highlights.exe
+/desktop/obj/
+/desktop/.build/
 *.log
 bin/
 /*.jpg

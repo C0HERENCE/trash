@@ -112,12 +112,27 @@ def _credential_from_poll(resp) -> Credential:
     )
 
 
-def _qr_login(no_open: bool) -> Credential:
+def _qr_login(no_open: bool, *, on_qr=None, on_status=None, cancel=None) -> Credential:
     qr_login = login_v2.QrCodeLogin()
-    sync(qr_login.generate_qrcode())
+    if on_qr:
+        # The library uses fixed temporary filenames. Isolate them in this
+        # desktop worker and release the images before waiting for a scan.
+        previous_dir = tempfile.tempdir
+        try:
+            with tempfile.TemporaryDirectory(dir=".", prefix=".bili-qr-") as folder:
+                tempfile.tempdir = os.path.abspath(folder)
+                sync(qr_login.generate_qrcode())
+        finally:
+            tempfile.tempdir = previous_dir
+    else:
+        sync(qr_login.generate_qrcode())
 
     link = getattr(qr_login, "_QrCodeLogin__qr_link", "")
-    if link:
+    if on_qr:
+        on_qr(qr_login.get_qrcode_picture().content)
+        if cancel and cancel.is_set():
+            raise InterruptedError("Sign-in cancelled.")
+    elif link:
         print(tr("[INFO] Scan the QR code with Bilibili app to login.", "[INFO] 请用哔哩哔哩客户端扫码登录。"))
         _print_qr(link)
         if not no_open:
@@ -146,7 +161,8 @@ def _qr_login(no_open: bool) -> Credential:
     if not qr_key:
         raise RuntimeError("无法获取二维码标识，请检查 bilibili-api-python 版本。")
 
-    while True:
+    previous = None
+    while not (cancel and cancel.is_set()):
         resp = sync(
             client.request(
                 method="GET",
@@ -159,16 +175,25 @@ def _qr_login(no_open: bool) -> Credential:
         data = (resp.json() or {}).get("data") or {}
         code = data.get("code", -1)
         if code in (86101, 86090):
-            time.sleep(1)
+            if on_status and previous != code:
+                on_status("scanned" if code == 86090 else "waiting")
+            previous = code
+            if cancel:
+                cancel.wait(1)
+            else:
+                time.sleep(1)
             continue
         if code == 86038:
             raise RuntimeError("QR code expired. Please retry.")
         if code == 0:
+            if on_status:
+                on_status("confirming")
             cred = _credential_from_poll(resp)
             if not cred.sessdata:
                 raise RuntimeError("登录成功但未获取到完整凭证，请重试。")
             return cred
         raise RuntimeError("未能确认 B 站登录状态，请重新扫码。")
+    raise InterruptedError("Sign-in cancelled.")
 
 
 def _extract_videos(data, max_items=5):

@@ -1,55 +1,24 @@
-# smart_concat.py
 # -*- coding: utf-8 -*-
+"""Join ordered replay clips in a directory or in clips/<subdir>.
+
+auto, sync and the old audiofix switch all use the sample-aligned path.
+Only --strategy reencode opts into a full video render and GPU detection.
+Raw copy and remux remain available for diagnostics.
 """
-Fast & robust concat for lots of mp4 clips (B站更稳的"能copy就copy"策略)
-
-Folder layout (same as your existing script):
-  <cwd>/
-    bin/ffmpeg(.exe), bin/ffprobe(.exe)   (optional, otherwise use PATH)
-    clips/<subdir>/*.mp4
-    clip_<ts>_<num>[_活人|_人机|_混合].mp4  (sorted by ts then num)
-
-Strategy (default: auto):
-  1) If all clips look perfectly compatible + no timestamp anomalies -> concat demuxer + -c copy  (fastest)
-  2) Else -> remux each clip (genpts/avoid_negative_ts/reset_timestamps) then concat -c copy     (still fast)
-  3) Else -> concat, keep video copy, re-encode audio (48k + async)                             (fast)
-  4) Else -> re-encode (CFR + rebuild PTS by frame/sample index)                                (slowest but most stable)
-
-Usage:
-  python smart_concat.py --sub my_subdir
-  python smart_concat.py --dir clips/my_subdir
-  python smart_concat.py --dir clips/my_subdir --strategy auto --fps 60
-  python smart_concat.py --dir clips/my_subdir --strategy copy
-"""
-
 from __future__ import annotations
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+import tempfile
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, List
+from sync_merge import NO_WINDOW, merge_synced
 from ui_language import tr
 
 NAME_RE = re.compile(r"^clip_(\d+)_(\d+)(?:_(?:human|bot|mixed|action|活人|人机|混合))?\.mp4$", re.IGNORECASE)
-
-WARN_PATTERNS = [
-    "Non-monotonous DTS",
-    "non monotonically increasing dts",
-    "Application provided invalid",
-    "timestamp discontinuity",
-    "Invalid DTS",
-    "Invalid PTS",
-    "dts <",
-    "pts <",
-    "Queue input is backward in time",
-    "corrupt",
-    "error while decoding",
-]
 
 # ---------------------------
 # Util
@@ -63,6 +32,7 @@ def run_capture(cmd: List[str]) -> str:
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        creationflags=NO_WINDOW,
         text=True,
         encoding="utf-8",
         errors="ignore",
@@ -75,7 +45,8 @@ def run_check(cmd: List[str], desc: str = ""):
         print("[Run]", desc)
     print("[Cmd]", " ".join(str(x) for x in cmd))
     print("=" * 100)
-    result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore')
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='ignore',
+                            creationflags=NO_WINDOW)
     if result.returncode != 0:
         print(tr("[Error] FFmpeg failed with exit code", "[Error] FFmpeg 执行失败，退出码"), result.returncode)
         if result.stderr:
@@ -127,15 +98,8 @@ def collect_clips(target_dir: Path):
 def write_concat_list(list_path: Path, files: List[Path]):
     with list_path.open("w", encoding="utf-8", newline="\n") as f:
         for p in files:
-            f.write(f"file '{p.resolve().as_posix()}'\n")
-
-def safe_float(x: Any) -> Optional[float]:
-    try:
-        if x is None:
-            return None
-        return float(x)
-    except:
-        return None
+            quoted = p.resolve().as_posix().replace("'", "'\\''")
+            f.write(f"file '{quoted}'\n")
 
 def parse_ratio(r: str) -> Optional[float]:
     # "60000/1001", "30/1"
@@ -159,15 +123,6 @@ def parse_ratio(r: str) -> Optional[float]:
 # Metadata / checks
 # ---------------------------
 
-@dataclass
-class ClipInfo:
-    path: Path
-    v_sig: Dict[str, Any]
-    a_sig: Dict[str, Any]
-    start_time: Optional[float]
-    vfr_suspect: bool
-    ffmpeg_warn: bool
-
 def ffprobe_json(ffprobe: Path, clip: Path) -> Dict[str, Any]:
     cmd = [
         str(ffprobe),
@@ -183,81 +138,6 @@ def ffprobe_json(ffprobe: Path, clip: Path) -> Dict[str, Any]:
     except json.JSONDecodeError:
         # Sometimes ffprobe prints nothing if file is broken
         return {}
-
-def extract_signatures(meta: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], Optional[float], bool]:
-    fmt = meta.get("format", {}) if isinstance(meta, dict) else {}
-    start_time = safe_float(fmt.get("start_time"))
-    v_sig: Dict[str, Any] = {}
-    a_sig: Dict[str, Any] = {}
-    vfr_suspect = False
-
-    streams = meta.get("streams", []) if isinstance(meta, dict) else []
-    v = None
-    a = None
-    for s in streams:
-        if not isinstance(s, dict):
-            continue
-        if s.get("codec_type") == "video" and v is None:
-            v = s
-        if s.get("codec_type") == "audio" and a is None:
-            a = s
-
-    if v:
-        # signature fields that must match for concat demuxer + copy
-        v_sig = {
-            "codec_name": v.get("codec_name"),
-            "profile": v.get("profile"),
-            "level": v.get("level"),
-            "width": v.get("width"),
-            "height": v.get("height"),
-            "pix_fmt": v.get("pix_fmt"),
-            "field_order": v.get("field_order"),
-            "sar": v.get("sample_aspect_ratio"),
-            "color_range": v.get("color_range"),
-            "color_space": v.get("color_space"),
-            "color_transfer": v.get("color_transfer"),
-            "color_primaries": v.get("color_primaries"),
-            "time_base": v.get("time_base"),
-            "r_frame_rate": v.get("r_frame_rate"),
-            "avg_frame_rate": v.get("avg_frame_rate"),
-        }
-        r = parse_ratio(str(v.get("r_frame_rate") or ""))
-        avg = parse_ratio(str(v.get("avg_frame_rate") or ""))
-        # Heuristic: r and avg differ a lot -> VFR suspect
-        if r and avg and r > 0 and avg > 0:
-            if abs(r - avg) / max(r, avg) > 0.02:  # >2% difference
-                vfr_suspect = True
-
-    if a:
-        a_sig = {
-            "codec_name": a.get("codec_name"),
-            "sample_rate": a.get("sample_rate"),
-            "channels": a.get("channels"),
-            "channel_layout": a.get("channel_layout"),
-            "time_base": a.get("time_base"),
-        }
-
-    return v_sig, a_sig, start_time, vfr_suspect
-
-def ffmpeg_warning_check(ffmpeg: Path, clip: Path) -> bool:
-    # Fast-ish: remux to null (no decode), but still catches many DTS/PTS/discontinuity warnings.
-    cmd = [
-        str(ffmpeg),
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-fflags", "+genpts",
-        "-i", str(clip),
-        "-map", "0",
-        "-c", "copy",
-        "-f", "null",
-        "-",
-    ]
-    out = run_capture(cmd)
-    out_lower = out.lower()
-    for p in WARN_PATTERNS:
-        if p.lower() in out_lower:
-            return True
-    return False
 
 def pick_target_fps_from_first(v_sig: Dict[str, Any]) -> int:
     # Prefer r_frame_rate, else avg_frame_rate
@@ -301,7 +181,8 @@ def detect_gpu_encoder(ffmpeg: Path, use_cpu_only: bool = False) -> Tuple[str, b
             # 简单测试编码器是否可用
             test_cmd = [str(ffmpeg), "-hide_banner", "-f", "lavfi", "-i", "testsrc=duration=1:size=640x480:rate=30",
                        "-c:v", encoder, "-t", "0.1", "-f", "null", "-"]
-            test_result = subprocess.run(test_cmd, capture_output=True, text=True, timeout=5)
+            test_result = subprocess.run(test_cmd, capture_output=True, text=True, timeout=5,
+                                         encoding='utf-8', errors='replace', creationflags=NO_WINDOW)
             
             if test_result.returncode == 0:
                 print(tr(f"[Info] Encoder {encoder} is available.", f"[Info] 编码器 {encoder} 可用。"))
@@ -418,54 +299,6 @@ def concat_video_copy_audio_reencode(ffmpeg: Path, list_file: Path, out_path: Pa
     run_check(cmd, tr("Copy video and re-encode audio", "保留视频流，重新编码音频"))
 
 
-def reencode_rebuild_pts_onepass(
-    ffmpeg: Path,
-    list_file: Path,
-    out_path: Path,
-    target_fps: int,
-    encoder: str,
-    is_gpu_encoder: bool,
-):
-    # Key: rebuild PTS with frame index / sample index (more robust than PTS-STARTPTS)
-    v_args = vcodec_args_for(encoder, is_gpu_encoder)
-    
-    # 基本命令
-    cmd = [
-        str(ffmpeg),
-        "-y", "-hide_banner", "-loglevel", "info",
-        "-fflags", "+genpts+igndts",
-        "-f", "concat", "-safe", "0",
-        "-i", str(list_file),
-    ]
-    
-    # 添加filter
-    if is_gpu_encoder and ("nvenc" in encoder):
-        # NVIDIA GPU编码，使用简单filter链
-        cmd.extend([
-            "-vf", f"fps={target_fps},setpts=N/({target_fps}*TB)",
-            "-vsync", "cfr",
-        ])
-    else:
-        # CPU编码或其他GPU编码
-        cmd.extend([
-            "-vf", f"fps={target_fps},setpts=N/({target_fps}*TB)",
-            "-vsync", "cfr",
-        ])
-    
-    # 添加音频处理和编码参数
-    cmd.extend([
-        "-af", "aresample=48000:async=1:first_pts=0,asetpts=N/SR/TB",
-        "-ar", "48000",
-        "-max_interleave_delta", "1M",
-        *v_args,
-        "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart",
-        str(out_path),
-    ])
-    
-    run_check(cmd, tr(f"Re-encode and rebuild timestamps at {target_fps} fps with {encoder}",
-                      f"使用 {encoder} 按 {target_fps} fps 重新编码并重建时间戳"))
-
 def normalize_each_then_concat_copy(
     ffmpeg: Path,
     files: List[Path],
@@ -514,69 +347,40 @@ def normalize_each_then_concat_copy(
     concat_video_copy_audio_reencode(ffmpeg, list_norm, out_path)
     return out_path
 
-# ---------------------------
-# Decision
-# ---------------------------
 
-def signatures_equal(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-    return a == b
+def _manual_merge(args, ffmpeg, ffprobe, files, target_dir, out_path):
+    # Do not leave a second, full rendered set on disk by default. Existing
+    # _norm / _fixed directories belong to earlier runs and are left alone.
+    with tempfile.TemporaryDirectory(prefix=".merge-", dir=out_path.parent) as tmp:
+        work = target_dir if args.keep_temp else Path(tmp)
+        movie = Path(tmp) / ("joined" + out_path.suffix)
+        if args.strategy == "reencode":
+            meta = ffprobe_json(ffprobe, files[0])
+            video = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), {})
+            fps = args.fps if args.fps > 0 else pick_target_fps_from_first(video)
+            encoder, gpu = detect_gpu_encoder(ffmpeg, use_cpu_only=args.cpu_only)
+            normalize_each_then_concat_copy(ffmpeg, files, work, fps, encoder, gpu, movie)
+        else:
+            print(tr("[Warn] Raw joins may drift at cut points. Use --strategy sync to align them.",
+                     "[警告] 原样拼接可能在切点处产生音画漂移。使用 --strategy sync 可自动对齐。"))
+            if args.strategy == "copy":
+                listing = work / "_ffmpeg_concat_list.txt"
+                write_concat_list(listing, files)
+                concat_copy(ffmpeg, listing, movie)
+            else:
+                concat_after_remux(ffmpeg, files, work, movie)
+        if not movie.is_file() or not movie.stat().st_size:
+            raise ValueError(tr("No output file was created.", "未生成输出文件。"))
+        movie.replace(out_path)
 
-def decide_strategy(clips: List[ClipInfo]) -> Tuple[str, List[str]]:
-    """
-    Return (strategy, reasons)
-    strategy in: copy, remux, audiofix, reencode_onepass
-    """
-    reasons: List[str] = []
-    if not clips:
-        return ("copy", [tr("no clips?", "没有片段。")])
-
-    base_v = clips[0].v_sig
-    base_a = clips[0].a_sig
-
-    all_v_equal = all(signatures_equal(c.v_sig, base_v) for c in clips)
-    all_a_equal = all(signatures_equal(c.a_sig, base_a) for c in clips)
-    any_vfr = any(c.vfr_suspect for c in clips)
-    any_warn = any(c.ffmpeg_warn for c in clips)
-    any_start_weird = any((c.start_time is not None and c.start_time < -0.001) for c in clips)
-
-    if not all_v_equal or not all_a_equal:
-        reasons.append(tr("The clips have different encoding settings. Direct stream copying may fail.",
-                          "片段的编码参数不一致，直接复制音视频流可能失败。"))
-        reasons.append(tr("Re-encode the clips and rebuild timestamps. Normalize each clip if needed.",
-                          "重新编码并重建时间戳，必要时逐段统一格式。"))
-        return ("reencode", reasons)
-
-    if any_vfr:
-        reasons.append(tr("The average and nominal frame rates differ. The clips may use a variable frame rate.",
-                          "平均帧率与标称帧率不同，片段可能使用可变帧率。"))
-        reasons.append(tr("Re-encode at a constant frame rate and rebuild timestamps to keep audio in sync.",
-                          "按固定帧率重新编码并重建时间戳，保持音画同步。"))
-        return ("reencode_onepass", reasons)
-
-    if any_warn or any_start_weird:
-        if any_warn:
-            reasons.append(tr("FFmpeg detected timestamp or demuxing warnings during the remux check.",
-                              "FFmpeg 在重新封装检查中报告了时间戳或解封装警告。"))
-        if any_start_weird:
-            reasons.append(tr("Some clips have a negative start time.", "部分片段的起始时间为负值。"))
-        reasons.append(tr("Remux to correct timestamps before joining the clips.", "先重新封装修正时间戳，再合并片段。"))
-        return ("remux", reasons)
-
-    reasons.append(tr("All clips have matching settings and consistent timestamps.", "所有片段的编码参数一致，时间戳正常。"))
-    reasons.append(tr("Join the clips by copying the streams.", "直接复制音视频流合并片段。"))
-    return ("copy", reasons)
-
-# ---------------------------
-# Main
-# ---------------------------
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sub", help="Subfolder under clips/ (equivalent to --dir clips/<sub>)")
     ap.add_argument("--dir", help="Directory containing the MP4 clips")
     ap.add_argument("--out", default="clips_all.mp4", help="Output filename (default: clips_all.mp4)")
-    ap.add_argument("--strategy", default="auto", choices=["auto", "copy", "remux", "audiofix", "reencode"],
-                    help="Merge method: auto, copy, remux, audiofix or reencode")
+    ap.add_argument("--strategy", default="auto", choices=["auto", "sync", "copy", "remux", "audiofix", "reencode"],
+                    help="auto/sync/audiofix repair cut boundaries, reencode renders all frames, copy/remux are raw")
     ap.add_argument("--fps", type=int, default=0, help="Target frame rate for re-encoding (0 = auto, typically 30 or 60)")
     ap.add_argument("--cpu-only", action="store_true", help="Use CPU encoding even when a GPU is available")
     ap.add_argument("--keep-temp", action="store_true", help="Keep intermediate folders such as _fixed and _norm")
@@ -584,14 +388,14 @@ def main():
 
     root = Path.cwd()
     # Prefer local bin (same idea as your existing script)
-    ffmpeg = which_or_local(root, "bin/ffmpeg.exe") or which_or_local(root, "bin/ffmpeg") or Path(shutil.which("ffmpeg") or "")
-    ffprobe = which_or_local(root, "bin/ffprobe.exe") or which_or_local(root, "bin/ffprobe") or Path(shutil.which("ffprobe") or "")
+    ffmpeg = which_or_local(root, "bin/ffmpeg.exe") or which_or_local(root, "bin/ffmpeg")
+    ffprobe = which_or_local(root, "bin/ffprobe.exe") or which_or_local(root, "bin/ffprobe")
 
-    if not ffmpeg or not str(ffmpeg):
+    if not ffmpeg or not ffmpeg.is_file():
         eprint(tr("[Error] FFmpeg not found. Put it in bin/ or add it to PATH.",
                   "[Error] 找不到 FFmpeg，请将其放入 bin/ 或添加到 PATH。"))
         sys.exit(1)
-    if not ffprobe or not str(ffprobe):
+    if not ffprobe or not ffprobe.is_file():
         eprint(tr("[Error] FFprobe not found. Put it in bin/ or add it to PATH.",
                   "[Error] 找不到 FFprobe，请将其放入 bin/ 或添加到 PATH。"))
         sys.exit(1)
@@ -634,114 +438,33 @@ def main():
         eprint(tr("[Error] No eligible replay clips to merge.", "[Error] 没有符合条件的回放片段可供合并。"))
         sys.exit(1)
 
-    out_path = (target_dir / args.out).resolve()
-    list_file = (target_dir / "_ffmpeg_concat_list.txt").resolve()
-    write_concat_list(list_file, files)
+    out_path = (target_dir / args.out).absolute()
+    if out_path.is_symlink() or out_path.resolve() in {p.resolve() for p in files}:
+        eprint(tr("[Error] The output must not replace an input clip.", "[错误] 输出路径不能覆盖原始片段。"))
+        sys.exit(1)
 
-    # Analyze clips (fast)
-    clips: List[ClipInfo] = []
-    print(tr("\n[Info] Checking the clips with FFprobe and a quick remux test...",
-             "\n[Info] 正在用 FFprobe 检查片段，并快速测试重新封装…"))
-    for i, f in enumerate(files, 1):
-        meta = ffprobe_json(ffprobe, f)
-        v_sig, a_sig, start_time, vfr = extract_signatures(meta)
-        warn = ffmpeg_warning_check(ffmpeg, f)
-        clips.append(ClipInfo(
-            path=f,
-            v_sig=v_sig,
-            a_sig=a_sig,
-            start_time=start_time,
-            vfr_suspect=vfr,
-            ffmpeg_warn=warn,
-        ))
-        # concise progress
-        if i <= 3 or i == len(files):
-            print(f"  [{i}/{len(files)}] {f.name}  vfr={vfr} warn={warn} start={start_time}")
-
-    # Decide
-    if args.strategy == "auto":
-        strategy, reasons = decide_strategy(clips)
-    else:
-        strategy = args.strategy
-        reasons = [tr(f"Requested merge method: {strategy}", f"已指定合并方式 {strategy}")]
-
-    print("\n" + "-" * 100)
-    print(tr("[Decision] strategy =", "[Decision] 合并策略 ="), strategy)
-    for r in reasons:
-        print(" -", r)
-    print("-" * 100 + "\n")
-
-    # Choose fps/encoder if needed
-    base_v = clips[0].v_sig
-    target_fps = args.fps if args.fps and args.fps > 0 else pick_target_fps_from_first(base_v)
-    
-    # 检测GPU编码器，支持强制使用CPU
-    encoder, is_gpu_encoder = detect_gpu_encoder(ffmpeg, use_cpu_only=args.cpu_only)
-    
-    print(tr(f"[Info] Encoder: {encoder} ({'GPU' if is_gpu_encoder else 'CPU'})",
-             f"[Info] 编码器 {encoder} ({'GPU' if is_gpu_encoder else 'CPU'})"))
-    print(tr(f"[Info] Target frame rate: {target_fps} fps", f"[Info] 目标帧率 {target_fps} fps"))
-
-    # Execute
+    timing = {}
     try:
-        if strategy == "copy":
-            concat_copy(ffmpeg, list_file, out_path)
-
-        elif strategy == "remux":
-            concat_after_remux(ffmpeg, files, target_dir, out_path)
-
-        elif strategy == "audiofix":
-            # Requires stream parameters to be compatible across segments; if not, normalize first
-            all_v_equal = all(clips[i].v_sig == clips[0].v_sig for i in range(len(clips)))
-            all_a_equal = all(clips[i].a_sig == clips[0].a_sig for i in range(len(clips)))
-            if not (all_v_equal and all_a_equal):
-                print(tr("[Warn] Stream settings differ. Normalizing each clip before merging.",
-                         "[Warn] 音视频流参数不一致，将先逐段统一格式再合并。"))
-                normalize_each_then_concat_copy(ffmpeg, files, target_dir, target_fps, encoder, is_gpu_encoder, out_path)
-            else:
-                concat_video_copy_audio_reencode(ffmpeg, list_file, out_path)
-
-        elif strategy in ("reencode", "reencode_onepass"):
-            # 逐段重编码再 concat copy：HLS copy 切出的片段带有每流不等长的隐藏负时间戳预滚
-            # （视频约 -1~-2s、音频约 -0.7s），一次性 concat 会在每个边界错位音频。
-            # 逐段独立重编码可洗掉预滚并使各段音视频时长严格一致。
-            normalize_each_then_concat_copy(ffmpeg, files, target_dir, target_fps, encoder, is_gpu_encoder, out_path)
-
+        if args.strategy in ("auto", "sync", "audiofix"):
+            merge_synced(files, out_path, ffmpeg=ffmpeg, ffprobe=ffprobe, timing=timing)
         else:
-            eprint(tr("[Error] Unknown strategy:", "[Error] 未知合并策略"), strategy)
-            sys.exit(2)
+            _manual_merge(args, ffmpeg, ffprobe, files, target_dir, out_path)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        eprint(tr(f"[Error] Could not merge clips: {exc}", f"[错误] 片段合并失败。{exc}"))
+        if args.strategy in ("auto", "sync", "audiofix"):
+            eprint(tr("For incompatible cuts, --strategy reencode explicitly renders the full video.",
+                      "如片段格式不兼容，可手动指定 --strategy reencode 重新编码整片。"))
+        sys.exit(1)
 
-    except subprocess.CalledProcessError as e:
-        eprint(tr(f"\n[Error] FFmpeg exited with code {e.returncode}.", f"\n[Error] FFmpeg 退出码为 {e.returncode}。"))
-        if e.returncode == 4294967274:
-            eprint(tr("[Error] Code 4294967274 (-22) usually means an invalid argument.",
-                      "[Error] 退出码 4294967274 (-22) 通常表示参数无效。"))
-            eprint(tr("[Error] Suggested fixes", "[Error] 建议尝试以下方法"))
-            eprint(tr("[Error] 1. Use --cpu-only to force CPU encoding.", "[Error] 1. 使用 --cpu-only 强制用 CPU 编码。"))
-            eprint(tr("[Error] 2. Try --strategy remux.", "[Error] 2. 尝试使用 --strategy remux 重新封装。"))
-            eprint(tr("[Error] 3. Check that your GPU driver and FFmpeg support hardware encoding.",
-                      "[Error] 3. 检查显卡驱动和 FFmpeg 是否支持硬件编码。"))
-        sys.exit(e.returncode)
-
-    if out_path.exists():
-        print(tr("\n[OK] Output file:", "\n[OK] 合并完成，输出文件"), out_path)
-        print(tr("[OK] Size in bytes:", "[OK] 文件大小（字节）"), out_path.stat().st_size)
-        print(tr(f"[Tip] Encoder: {encoder} ({'GPU' if is_gpu_encoder else 'CPU'})",
-                 f"[Tip] 编码器 {encoder} ({'GPU' if is_gpu_encoder else 'CPU'})"))
-        print(tr("[Tip] If audio drifts out of sync after uploading to Bilibili, use --strategy reencode to rebuild timestamps.",
-                 "[Tip] 如果上传到 B 站后出现音画不同步，可使用 --strategy reencode 重建时间戳。"))
-    else:
-        eprint(tr("\n[Error] No output file was created:", "\n[Error] 未生成输出文件"), out_path)
+    if not out_path.is_file():
+        eprint(tr("[Error] No output file was created.", "[错误] 未生成输出文件。"))
         sys.exit(2)
+    if (target_dir / "clip_index.json").is_file():
+        from clip_catalog import catalog
+        catalog(target_dir, movie=out_path, timing=timing, write=True, files=files)
+    print(tr("[OK] Output file:", "[成功] 合并完成，输出文件"), out_path)
+    print(tr("[OK] Size in bytes:", "[成功] 文件大小（字节）"), out_path.stat().st_size)
 
-    # Cleanup (optional)
-    if not args.keep_temp:
-        # Conservative: only remove temp dirs we created
-        for d in ["_fixed", "_norm"]:
-            p = target_dir / d
-            if p.exists() and p.is_dir():
-                # don't delete automatically if user might want to inspect logs/files
-                pass
 
 if __name__ == "__main__":
     from console_output import configure_output

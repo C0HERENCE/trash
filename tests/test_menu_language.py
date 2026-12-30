@@ -41,6 +41,8 @@ class MenuLanguageTests(unittest.TestCase):
             self.assertEqual(re.findall(r"^  \[(\d+)\]", section, re.M),
                              [str(i) for i in range(1, 13)] + ["0"])
         self.assertNotRegex(english, r"[\u4e00-\u9fff]")
+        self.assertNotIn("epic shots", chinese.lower())
+        self.assertIn("超级精彩击杀", chinese)
         for line in chinese.splitlines():
             if line.startswith("  ["):
                 self.assertRegex(line, r"[\u4e00-\u9fff]")
@@ -51,7 +53,7 @@ class MenuLanguageTests(unittest.TestCase):
         self.enter(patch.object(local_video, "run", side_effect=AssertionError("edit")))
         text, _ = self.run_menu("11", "0", "10", "0", "12", "0")
         self.assertTrue(text.startswith("\n当前剪辑模式 · 只剪真人"))
-        for label in ("[4] 设置 epic shots 筛选条件", "[1] 自动匹配", "[2] 手动校准",
+        for label in ("[3] 超级精彩击杀", "[4] 设置「超级精彩击杀」筛选条件", "[1] 自动匹配", "[2] 手动校准",
                       "Current clip mode · Human players only"):
             self.assertIn(label, text)
         self.assertEqual(self.path.read_text(), "en")

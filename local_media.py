@@ -20,6 +20,7 @@ from ui_language import tr
 BIN = Path(__file__).resolve().parent / "bin"
 PROBE = BIN / "ffprobe.exe"
 FFMPEG = BIN / "ffmpeg.exe"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 @dataclass
@@ -39,7 +40,7 @@ class Recording:
 def _probe(path):
     data = json.loads(subprocess.check_output([
         PROBE, "-v", "error", "-show_format", "-show_streams", "-of", "json", path
-    ]))
+    ], creationflags=NO_WINDOW))
     video = next((s for s in data["streams"] if s["codec_type"] == "video"
                   and not s.get("disposition", {}).get("attached_pic")), None)
     audio = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
@@ -54,7 +55,7 @@ def _read_keys(path, stream, origin):
     keys, decode_times, stamps = [], {}, []
     cmd = [PROBE, "-v", "error", "-select_streams", str(stream),
            "-show_entries", "packet=pts_time,dts_time,pos,size,flags", "-of", "compact=p=0", path]
-    with path.open("rb") as src, subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+    with path.open("rb") as src, subprocess.Popen(cmd, stdout=subprocess.PIPE, creationflags=NO_WINDOW) as proc:
         for line in proc.stdout:
             if b"flags=K" not in line:
                 continue
@@ -129,23 +130,25 @@ def inspect_recording(path: Path, *, manual=False) -> Recording:
 
 
 def _ffmpeg(*args):
-    subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-xerror", "-y", *args], check=True)
+    subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-xerror", "-y", *args],
+                   check=True, creationflags=NO_WINDOW)
 
 
-def _counter_frames(rec, left, right, native):
+def _counter_frames(rec, left, right, native, top=4, *, replay=False):
     # 以 1920x1080 画面为基准，裁剪后才缩放。保留解码帧的实际时间戳。
     x, w, h = (90, 80, 30) if native else (400, 104, 40)
-    vf = (f"crop=iw*{w}/1920:ih*{h}/1080:iw*{x}/1920:ih*4/1080,"
+    vf = (f"crop=iw*{w}/1920:ih*{h}/1080:iw*{x}/1920:ih*{top}/1080,"
           "scale=104:40,format=gray,settb=AVTB,showinfo")
     # 无可信时间时只解码关键帧，快速寻找淘汰间隔，随后在候选时刻逐帧细查。
     window = (["-skip_frame", "nokey"] if right is None else
               ["-ss", f"{left:.6f}", "-t", f"{right-left:.6f}"])
     result = subprocess.run([
-        FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "info", "-threads", "6",
+        FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "info", "-threads", "2" if replay else "6",
+        *(["-filter_threads", "1", "-skip_frame", "noref"] if replay else []),
         "-copyts", "-start_at_zero", *window,
         "-i", rec.path, "-map", f"0:{rec.video['index']}", "-vf", vf,
         "-fps_mode", "passthrough", "-f", "rawvideo", "-"
-    ], capture_output=True, check=True)
+    ], capture_output=True, check=True, creationflags=NO_WINDOW)
     times = [int(s) / 1e6 for s in re.findall(rb"\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:", result.stderr)]
     frame_size = 104 * 40
     if len(times) * frame_size != len(result.stdout):
@@ -157,21 +160,29 @@ def _counter_frames(rec, left, right, native):
         rows = (base + y * 104 + x for y in range(6, 34))
         return int.from_bytes(b"".join(raw[i:i+width] for i in rows), "big")
 
-    digits = [pixels(i, 60, 36) for i in range(0, len(raw), frame_size)]
+    digits = [pixels(i, 52 if replay and native else 60, 29 if replay and native else 36)
+              for i in range(0, len(raw), frame_size)]
     labels = [pixels(i, 2, 52) for i in range(0, len(raw), frame_size)]
     return times, digits, labels
 
 
-def _counter_changes(rec, left, right, *, native=False):
+def _counter_changes(rec, left, right, *, native=False, top=4, replay=False):
     """检测左上角淘汰栏数字变化。没有直播放大层时可改读游戏原生计数器。"""
-    times, digits, labels = _counter_frames(rec, left, right, native)
+    times, digits, labels = _counter_frames(rec, left, right, native, top, replay=replay)
     margin = 1 if right is None else 5
     for i in range(margin, len(times)-margin):
         old, new = digits[i-1], digits[i]
         jump = (old ^ new).bit_count()
-        if jump < 20 or not (50 < old.bit_count() < 500 and 50 < new.bit_count() < 500):
+        low, high = (24, 180) if replay and native else (50, 500)
+        if jump < 20 or not (low < old.bit_count() < high and low < new.bit_count() < high):
             continue
-        if not 190 < labels[i].bit_count() < 600 or (labels[i-margin] ^ labels[i]).bit_count() > 115:
+        if replay and native:
+            # 直播横屏有黑边，原生“淘汰”字形比放大的 HUD 小。排除遮罩闪烁。
+            if not 100 < labels[i].bit_count() < 285 or (labels[i-margin] ^ labels[i]).bit_count() > 42:
+                continue
+            if (labels[i+margin] ^ labels[i]).bit_count() > 42:
+                continue
+        elif not 190 < labels[i].bit_count() < 600 or (labels[i-margin] ^ labels[i]).bit_count() > 115:
             continue
         if right is None:
             if jump >= 55:
@@ -298,7 +309,7 @@ def align_events(rec: Recording, matches: list[dict], *, mode="all", settings=No
     if not spans:
         if mode == "super":
             raise ValueError(tr("No events matched your epic shots filters. Upload skipped. Adjust the rules in Settings.",
-                                "没有事件符合 epic shots 筛选条件，已跳过投稿。可在设置中调整规则。"))
+                                "没有事件符合「超级精彩击杀」筛选条件，已跳过投稿。可在设置中调整规则。"))
         raise ValueError(tr("No knockdowns or eliminations in this video. Upload skipped.",
                             "这段录像中没有击倒或淘汰记录，已跳过投稿。"))
     return _segments(rec, spans)

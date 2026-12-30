@@ -50,12 +50,12 @@ def _place(window, unit):
 
 def _scroll(page, unit):
     canvas = tk.Canvas(page, highlightthickness=0, background=ttk.Style(page).lookup("TFrame", "background"),
-                       width=unit * 38, height=unit * 22, yscrollincrement=unit)
+                       width=unit * 36, height=unit * 18, yscrollincrement=unit)
     bar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
     bar.pack(side="right", fill="y")
     canvas.pack(side="left", fill="both", expand=True)
     canvas.configure(yscrollcommand=bar.set)
-    body = ttk.Frame(canvas, padding=unit // 2)
+    body = ttk.Frame(canvas, padding=unit // 3)
     item = canvas.create_window(0, 0, window=body, anchor="nw")
     canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
     body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox(item)))
@@ -83,7 +83,7 @@ def _choose_weapons(parent, mode, value, unit, ui):
     dialog.withdraw()
     dialog.transient(parent)
     dialog.title(f"{ui('Choose weapons', '选择武器型号')} · {ui(*_MODES[mode])}")
-    frame = ttk.Frame(dialog, padding=unit)
+    frame = ttk.Frame(dialog, padding=unit // 2)
     frame.pack(fill="both", expand=True)
     tokens = weapon_tokens(value.get())
     choices = {name: tk.BooleanVar(dialog, name in tokens)
@@ -136,12 +136,12 @@ def _choose_weapons(parent, mode, value, unit, ui):
     search = ttk.Entry(toolbar, textvariable=query)
     search.pack(side="left", fill="x", expand=True, padx=gap)
     buttons = ttk.Frame(frame)
-    buttons.pack(side="bottom", fill="x", pady=(unit, 0))
+    buttons.pack(side="bottom", fill="x", pady=(unit // 2, 0))
     ttk.Label(buttons, textvariable=count).pack(side="left")
     ttk.Button(buttons, text=ui("Apply selection", "使用所选"), command=confirm).pack(side="right")
     ttk.Button(buttons, text=ui("Cancel", "取消"), command=dialog.destroy).pack(side="right", padx=gap)
     extra = ttk.Frame(frame)
-    extra.pack(side="bottom", fill="x", pady=(unit, 0))
+    extra.pack(side="bottom", fill="x", pady=(unit // 2, 0))
     ttk.Label(extra, text=ui("Custom weapons (comma-separated)", "自填型号（逗号分隔）")).pack(side="left")
     ttk.Entry(extra, textvariable=custom).pack(side="left", fill="x", expand=True, padx=(gap, 0))
     canvas, body = _scroll(frame, unit)
@@ -192,7 +192,7 @@ def _choose_weapons(parent, mode, value, unit, ui):
 
 def _profile(modes, mode, unit, ui):
     window = modes.winfo_toplevel()
-    gap = max(3, unit // 3)
+    gap = max(3, unit // 4)
     frame = ttk.Frame(modes, padding=(gap, 0, gap, gap))
     modes.add(frame, text=ui(*_MODES[mode]))
     flags = {k: tk.BooleanVar(window) for k in ("enabled", "human_only")}
@@ -239,7 +239,7 @@ def _profile(modes, mode, unit, ui):
             control.bind("<MouseWheel>", scroll_rules)
         else:
             control = ttk.Entry(row, width=22, textvariable=values[key])
-        control.pack(side="left", padx=(0, unit))
+        control.pack(side="left", padx=(0, 2 * gap))
         inputs[key] = tab, control
 
     scope = ttk.Frame(frame)
@@ -268,13 +268,13 @@ def _profile(modes, mode, unit, ui):
             if mode == "team" and rule.get("classic_only"):
                 continue
             if index:
-                ttk.Separator(body).pack(fill="x", pady=gap)
+                ttk.Separator(body).pack(fill="x", pady=max(2, gap // 2))
             row = ttk.Frame(body)
             row.pack(fill="x")
             key = rule["key"]
             rules[key] = tk.BooleanVar(window)
             ui.bind(ttk.Checkbutton(row, variable=rules[key]), rule["label"],
-                    rule["event_name"]).pack(side="left", padx=(0, unit))
+                    rule["event_name"]).pack(side="left", padx=(0, 2 * gap))
             if "weapons" in rule.get("fields", []):
                 row = ttk.Frame(body)
                 row.pack(fill="x", padx=(unit, 0), pady=(gap, 0))
@@ -324,10 +324,10 @@ def _profile(modes, mode, unit, ui):
 def _edit(window):
     ui = _Language(preferred_language())
     language = tk.StringVar(window, ui.code)
-    ui.updates.append(lambda: window.title(ui("epic shots settings", "epic shots 设置")))
+    ui.updates.append(lambda: window.title(ui("epic shots settings", "超级精彩击杀设置")))
     unit = font.nametofont("TkDefaultFont", root=window).metrics("linespace")
     gap = max(3, unit // 3)
-    frame = ttk.Frame(window, padding=unit)
+    frame = ttk.Frame(window, padding=unit // 2)
     frame.pack(fill="both", expand=True)
 
     def change_language():
@@ -356,9 +356,9 @@ def _edit(window):
     intro.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(1, e.width)))
     # 矮屏先为操作按钮预留空间，剩余高度由可滚动的规则页使用。
     buttons = ttk.Frame(frame)
-    buttons.pack(side="bottom", fill="x", pady=(unit, 0))
+    buttons.pack(side="bottom", fill="x", pady=(unit // 2, 0))
     style = ttk.Style(window)
-    style.configure("Modes.TNotebook.Tab", padding=(unit, gap))
+    style.configure("Modes.TNotebook.Tab", padding=(2 * gap, gap // 2))
     style.map("Modes.TNotebook.Tab", foreground=[("selected", "#13549A")])
     modes = ttk.Notebook(frame, style="Modes.TNotebook")
     modes.pack(fill="both", expand=True)
@@ -418,7 +418,8 @@ def edit_settings():
             _dialog.transient(root)
         return _edit(_dialog)
     except tk.TclError as exc:
-        raise RuntimeError(f"Could not open epic shots settings. {exc}") from exc
+        message = "无法打开「超级精彩击杀」设置。" if preferred_language() == "zh" else "Could not open epic shots settings."
+        raise RuntimeError(f"{message} {exc}") from exc
     finally:
         if _dialog is not None:
             try:

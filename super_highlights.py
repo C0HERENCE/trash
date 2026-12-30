@@ -12,6 +12,14 @@ from weapon_catalog import weapon_model, weapon_tokens
 _COLLISION_DAMAGE = 20
 
 
+def _tag(event, key, detail=None):
+    """保留原有时间表的理由，同时记录稳定的规则名供片段列表和简介使用。"""
+    reason = detail or RULES[key]["event_name"]
+    if reason not in event["reasons"]:
+        event["reasons"].append(reason)
+    event.setdefault("categories", {})[key] = reason
+
+
 def _number(value, default=0):
     try:
         value = float(value)
@@ -195,7 +203,7 @@ def enrich_events(data, start, hero, targets, resources, hits, settings, team):
                      target=target[0] if target else None, target_is_ai=target[1] if target else None,
                      weapon=weapon, life=life_at(t), reasons=[])
         if rule:
-            event["reasons"].append(detail or RULES[rule]["event_name"])
+            _tag(event, rule, detail)
         events.append(event)
         return event
 
@@ -249,7 +257,7 @@ def enrich_events(data, start, hero, targets, resources, hits, settings, team):
 
         def mark(key, label=None):
             if key in enabled:
-                event["reasons"].append(label or RULES[key]["event_name"])
+                _tag(event, key, label)
 
         def mark_ride(uid, key, label):
             for begin, end, vehicle, _ in rides.get(uid, ()):
@@ -299,8 +307,7 @@ def enrich_events(data, start, hero, targets, resources, hits, settings, team):
                 continue
             event = credited.get((t, kind, victim))
             if event is not None:
-                if reason not in event["reasons"]:
-                    event["reasons"].append(reason)
+                _tag(event, "vehicle_ram", reason)
             else:
                 # 补撞他人击倒的敌人时，不能给本人的 HUD 校时和连杀多计一次淘汰。
                 label = "击倒" if kind == "击倒" else "撞击补淘汰"
@@ -335,7 +342,7 @@ def enrich_events(data, start, hero, targets, resources, hits, settings, team):
             if finish or "assist" in enabled:
                 event = add(t, "助攻", "assist" if "assist" in enabled else None, target)
                 if finish:
-                    event["reasons"].append(RULES["finish"]["event_name"])
+                    _tag(event, "finish")
     if enabled & {"rescue", "saved", "self_rescue"}:
         for t, e in rows("heals", None):
             if _number(e.get("step")) != 2:
@@ -405,6 +412,7 @@ def select_events(events, settings, *, team=False):
         if settings["human_only"] and (original.get("target_is_ai") or original.get("mixed")):
             continue
         event = dict(original, reasons=list(original.get("reasons", [])), team=team,
+                     categories=dict(original.get("categories", {})),
                      pad_before=settings["before"], pad_after=settings["after"])
         candidates.append(event)
         if not event.get("delayed"):
@@ -413,7 +421,7 @@ def select_events(events, settings, *, team=False):
         if kind == "淘汰" and "streak" in enabled:
             for n, e in enumerate(batch, 1):
                 if n >= settings["streak_count"]:
-                    e["reasons"].append(f"不死 {n} 连杀")
+                    _tag(e, "streak", f"不死 {n} 连杀")
         if kind == "淘汰" and "multi" in enabled:
             seconds, threshold = settings["multi_seconds"], settings["multi_count"]
             reason = f"{seconds} 秒内至少 {threshold} 杀"
@@ -434,6 +442,5 @@ def select_events(events, settings, *, team=False):
                 total -= window.popleft().get("points", 1)
             if total >= threshold:
                 for member in window:
-                    if reason not in member["reasons"]:
-                        member["reasons"].append(reason)
+                    _tag(member, {"淘汰": "multi", "击倒": "multi_down", "命中": "burst"}[kind], reason)
     return [event for event in candidates if event["reasons"]]

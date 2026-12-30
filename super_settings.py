@@ -116,7 +116,7 @@ DEFAULTS = {
 def _validate_profile(values, mode):
     if not isinstance(values, dict) or values.keys() != DEFAULTS[mode].keys():
         raise SettingsError("Incomplete epic shots settings. Restore defaults and try again.",
-                            "epic shots 设置不完整，请恢复默认设置后重试。")
+                            "「超级精彩击杀」设置不完整，请恢复默认设置后重试。")
     result = dict(values)
     for key in ("human_only", "enabled"):
         if type(result[key]) is not bool:
