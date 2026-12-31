@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import requests
 
 from g4p_accounts import ACCOUNTS_DIR, list_account_paths
-from g4p_battles import LoginCancelled, LoginExpired, _check_cancel, login_flow, qq_qr_login_flow
+from g4p_battles import LoginCancelled, LoginExpired, QQSignInError, _check_cancel, login_flow, qq_qr_login_flow
 from game_for_peace.account import LOGIN_INFO_PATH, AccountManager
 from game_for_peace.gp_client import GpRequestClient
 from ui_language import tr
@@ -112,6 +112,22 @@ def save_selection(keys: list[str]) -> None:
     _write(SELECTION_PATH, {"selected": list(dict.fromkeys(keys))})
 
 
+def delete_account(key: str) -> None:
+    path = _resolve(key)
+    if path.parent == ACCOUNTS_DIR and (ACCOUNTS_DIR.is_symlink() or
+                                       getattr(ACCOUNTS_DIR, "is_junction", lambda: False)()):
+        raise AccountError(tr("Check the account directory.", "请检查账号目录，无法删除链接目录中的文件。"))
+    remaining = [p.as_posix() for p in selected_paths() if p != path]
+    try:
+        path.unlink()
+    except OSError:
+        raise AccountError(tr("Could not delete the sign-in file.", "无法删除本地登录文件，请检查文件权限。")) from None
+    try:
+        save_selection(remaining)
+    except AccountError:
+        raise AccountError(tr("File deleted. Check your account selection.", "账号已删除，但选择未保存，请检查勾选状态。")) from None
+
+
 @contextmanager
 def _client(account):
     try:
@@ -120,6 +136,8 @@ def _client(account):
             yield client
     except (LoginCancelled, AccountError):
         raise
+    except QQSignInError as exc:
+        raise AccountError(str(exc)) from None
     except LoginExpired:
         raise AccountError(tr("QR code expired. Request another code.", "二维码已过期，请重新获取。")) from None
     except requests.RequestException:
@@ -131,7 +149,11 @@ def _client(account):
 
 
 def _verified_roles(client):
-    roles = client.get_all_roles()
+    try:
+        roles = client.get_all_roles()
+    except (RuntimeError, ValueError):
+        raise AccountError(tr("Camp could not load roles. Check your linked characters in the Camp app.",
+                              "营地角色查询失败，请在和平营地 App 检查角色绑定。")) from None
     if not isinstance(roles, list) or not roles or any(
         not isinstance(r, dict) or not r.get("roleId") or not r.get("openid")
         or not isinstance(r.get("roleName"), str) or not r["roleName"].strip()

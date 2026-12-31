@@ -51,6 +51,19 @@ class DesktopAccountTests(unittest.TestCase):
     def add(self, name="新账号", kind="wx", **kwargs):
         return accounts.add_account(name, kind, self.qr.append, self.cancel, self.status.append, **kwargs)
 
+    def test_delete_only_listed_account_and_keep_selection(self):
+        first = self.save("g4p_accounts/a.txt")
+        other = self.save("g4p_accounts/b.txt")
+        outside = self.save("other.txt")
+        with self.assertRaises(accounts.AccountError):
+            accounts.delete_account("g4p_accounts/../other.txt")
+        accounts.delete_account(first.as_posix())
+        self.assertFalse(first.exists())
+        self.assertTrue(outside.exists())
+        self.assertEqual(accounts.selected_paths(), [other])
+        accounts.delete_account(other.as_posix())
+        self.assertEqual(accounts.selected_paths(), [])
+
     def test_offline_selection_and_legacy_fallback(self):
         legacy = self.save("LoginInfo.txt")
         self.assertEqual(accounts.selected_paths(), [legacy])
@@ -103,6 +116,45 @@ class DesktopAccountTests(unittest.TestCase):
         self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertEqual(self.output.getvalue(), "")
         self.client.session.close.assert_called_once()
+
+    def test_qq_web_redirect_stops_at_app_and_rejects_foreign_sites(self):
+        session = Mock()
+        start = "https://ssl.ptlogin2.qq.com/start"
+        end = "auth://www.qq.com/#access_token=test&state=abc"
+        session.get.side_effect = [Mock(is_redirect=True, headers={"Location": "/next"}),
+                                   Mock(is_redirect=True, headers={"Location": end})]
+        self.assertEqual(login._qq_callback_url(session, start, self.cancel), end)
+        self.assertEqual(session.get.call_count, 2)
+        for call in session.get.call_args_list:
+            self.assertFalse(call.kwargs["allow_redirects"])
+        session.get.side_effect = [Mock(is_redirect=True, headers={"Location": "https://graph.qq.com.invalid/"})]
+        with self.assertRaises(login.QQSignInError):
+            login._qq_callback_url(session, start, self.cancel)
+        self.assertEqual(session.get.call_count, 3)
+        relay = "https://imgcache.qq.com/open/connect/widget/mobile/login/proxy.htm#redirect_uri_key=example"
+        session.get.side_effect = [Mock(text='_Callback(' + json.dumps(dict(ret=0, url=end)) + ');')]
+        self.assertEqual(login._qq_callback_url(session, relay, self.cancel), end)
+        self.assertEqual(session.get.call_args.kwargs["params"], {"keystr": "example"})
+        session.get.side_effect = [Mock(text='_Callback({"ret":1003});')]
+        with self.assertRaises(login.QQSignInError):
+            login._qq_callback_url(session, relay, self.cancel)
+        session.get.side_effect = [Mock(is_redirect=False, text=f"location.replace('{end}')")]
+        self.assertEqual(login._qq_callback_url(session, start, self.cancel), end)
+
+    def test_qq_callback_encodings_and_validation(self):
+        parse = login.GpRequestClient.parse_qq_redirect
+        for url in (r"auth:\/\/www.qq.com\/#access_token=test\x26state\u003dabc",
+                    "auth%3A%2F%2Fwww.qq.com%23access_token%3Dtest%26state%3Dabc",
+                    "auth://www.qq.com?state=abc#access_token=test",
+                    "auth://www.qq.com/#?access_token=test&amp;state=abc"):
+            with self.subTest(url=url):
+                self.assertEqual(parse(url), dict(access_token="test", state="abc"))
+        for url in ("auth://www.qq.com.example.org/#access_token=test",
+                    "auth://www.qq.com/?state=abc#access_token=test&state=xyz",
+                    "auth://www.qq.com/#access_token=test&access_token=",
+                    "auth://www.qq.com/#state=abc"):
+            with self.assertRaises(ValueError):
+                parse(url)
 
     def test_qq_scan_uses_gui_callback_and_expires_without_overwriting(self):
         self.client.parse_qq_redirect.side_effect = lambda _: dict(

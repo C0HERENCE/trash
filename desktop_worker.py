@@ -341,6 +341,9 @@ def dispatch(req):
     if op == "select":
         from desktop_accounts import save_selection
         save_selection(req["keys"])
+    elif op == "delete_account":
+        from desktop_accounts import delete_account
+        delete_account(req["key"])
     elif op == "check":
         from desktop_accounts import check_account
         return check_account(req["key"])

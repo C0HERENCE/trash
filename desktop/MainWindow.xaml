@@ -542,6 +542,7 @@
                                                 <Button Style="{StaticResource Flat}" IsEnabled="{Binding Valid}" Content="{h:T '校验角色', 'Verify'}" Click="CheckAccount"/>
                                                 <Button Style="{StaticResource Flat}" Content="{h:T '重新扫码', 'Sign in'}" Click="Relogin"/>
                                                 <Button Style="{StaticResource Link}" IsEnabled="{Binding Valid}" Content="{h:T '只用这个', 'Use only'}" Click="SelectOnly"/>
+                                                <Button Style="{StaticResource Flat}" Foreground="{StaticResource Danger}" Content="{h:T '删除', 'Delete'}" Click="DeleteAccount"/>
                                             </StackPanel>
                                         </Grid>
                                     </DataTemplate>

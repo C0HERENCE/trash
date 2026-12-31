@@ -1,7 +1,7 @@
 import hashlib
 import re
 import time
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 import requests
 
@@ -13,6 +13,10 @@ QQ_APP_ID = "1105412664"
 QQ_AUTH_URL = "https://graph.qq.com/oauth2.0/authorize"
 QQ_REDIRECT_URI = "auth://www.qq.com"
 QQ_ME_URL = "https://graph.qq.com/oauth2.0/me"
+
+
+class QQCallbackError(ValueError):
+    """Only a fixed reason code, never the authorization URL."""
 
 
 class GpRequestClient:
@@ -137,12 +141,20 @@ class GpRequestClient:
     @staticmethod
     def parse_qq_redirect(text):
         """仅处理本次扫码授权返回的回调。"""
-        uri = urlparse(text)
-        if uri._replace(query="", fragment="").geturl().rstrip("/") != QQ_REDIRECT_URI:
-            raise ValueError("QQ 授权回调地址不匹配")
-        fields = parse_qs("&".join((uri.query, uri.fragment)))
-        if not fields.get("access_token") or any(len(v) != 1 for v in fields.values()):
-            raise ValueError("QQ 授权回调无效")
+        # ptuiCB returns a JavaScript string. Decode escapes without executing it.
+        text = re.sub(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(/))",
+                      lambda m: m[3] or chr(int(m[1] or m[2], 16)), text.strip())
+        if text.lower().startswith("auth%3a"):
+            text = unquote(text)
+        uri = urlparse(text.replace("&amp;", "&"))
+        if uri.scheme != "auth" or uri.netloc.lower() != "www.qq.com" or uri.path not in ("", "/") or uri.params:
+            raise QQCallbackError("https" if uri.scheme == "https" else "address")
+        fields = parse_qs("&".join((uri.query, uri.fragment.lstrip("?"))), keep_blank_values=True)
+        if not fields.get("access_token", [""])[0]:
+            raise QQCallbackError("denied" if "error" in fields else "missing")
+        if any(len(v) != 1 for k, v in fields.items()
+               if k in ("access_token", "openid", "state", "pay_token", "pf", "pfkey")):
+            raise QQCallbackError("duplicate")
         return {k: v[0] for k, v in fields.items()}
 
     def fetch_qq_openid(self, access_token):
