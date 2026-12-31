@@ -23,10 +23,16 @@ public partial class MainWindow
         UseChinese.IsChecked = !English;
         UseEnglish.IsChecked = English;
         ReplayPlaceholder.Text = L("默认 · ", "Default · ") + Path.Combine(Root, "clips");
+        DownloadWorkers.Text = state.Preferences.DownloadWorkers;
+        HumanBefore.Text = state.Preferences.HumanBefore;
+        HumanAfter.Text = state.Preferences.HumanAfter;
+        BotBefore.Text = state.Preferences.BotBefore;
+        BotAfter.Text = state.Preferences.BotAfter;
         ReplayRoot.Text = state.Preferences.ReplayRoot;
         LocalRoot.Text = state.Preferences.LocalRoot;
         TemplatePath.Text = state.Preferences.TemplatePath;
         UploadTitle.Text = state.Preferences.Title;
+        LoadUploadForm(state.UploadForm);
         TitleChanged(UploadTitle, null!);
     }
 
@@ -34,6 +40,24 @@ public partial class MainWindow
     {
         returnPage = page;
         NavigateTo("settings");
+        SettingsTabs.SelectedItem = GeneralTab;
+    }
+
+    private void TimingClick(object sender, RoutedEventArgs e)
+    {
+        OutputSettingsClick(sender, e);
+        SettingsTabs.SelectedItem = TimingTab;
+        TimingScroll.ScrollToTop();
+        HumanBefore.Focus();
+        HumanBefore.SelectAll();
+    }
+
+    private void ResetTiming(object sender, RoutedEventArgs e)
+    {
+        HumanBefore.Text = "12";
+        HumanAfter.Text = "5";
+        BotBefore.Text = "5";
+        BotAfter.Text = "2";
     }
 
     private void TitleChanged(object sender, TextChangedEventArgs e)
@@ -67,11 +91,11 @@ public partial class MainWindow
 
     private void ResetPath(object sender, RoutedEventArgs e) => ((TextBox)((Button)sender).CommandParameter).Clear();
 
-    private void ChooseTemplate(object sender, RoutedEventArgs e)
+    private async void ChooseTemplate(object sender, RoutedEventArgs e)
     {
         var picker = new OpenFileDialog { Filter = "JSON (*.json)|*.json", InitialDirectory = Path.Combine(Root, "bilibili"),
             Title = L("选择投稿模板", "Choose upload template") };
-        if (picker.ShowDialog(this) == true) TemplatePath.Text = picker.FileName;
+        if (picker.ShowDialog(this) == true) await ChangeTemplate(picker.FileName);
     }
 
     private void CancelPreferences(object sender, RoutedEventArgs e)
@@ -82,8 +106,16 @@ public partial class MainWindow
 
     private async void SavePreferences(object sender, RoutedEventArgs e)
     {
+        if (!uploadFormReady)
+        {
+            Report(L("请选择有效的投稿模板或恢复默认。", "Choose a valid template or reset it."), true);
+            return;
+        }
         var preferences = new Preferences { ReplayRoot = ReplayRoot.Text, LocalRoot = LocalRoot.Text,
-            TemplatePath = TemplatePath.Text, Title = UploadTitle.Text };
+            DownloadWorkers = DownloadWorkers.Text,
+            HumanBefore = HumanBefore.Text, HumanAfter = HumanAfter.Text,
+            BotBefore = BotBefore.Text, BotAfter = BotAfter.Text,
+            TemplatePath = TemplatePath.Text, Title = UploadTitle.Text, Upload = ReadUploadForm() };
         var language = UseEnglish.IsChecked == true ? "en" : "zh";
         var result = await Run(new { op = "preferences", preferences, language }, L("正在保存设置…", "Saving settings…"));
         if (result == null) return;

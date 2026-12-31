@@ -56,13 +56,59 @@ class OutputSettingsTests(unittest.TestCase):
         self.assertTrue((replay / "live/clip_1700000000_17.mp4").exists())
         self.assertEqual(self.source.read_bytes(), b"untouched")
 
+    def test_timing_defaults_validation_and_round_trip(self):
+        settings.SETTINGS.write_text('{"title":"old"}')
+        prefs = settings.read_preferences()
+        self.assertEqual(settings.clip_timing(prefs).bot, (5, 2))
+        self.assertEqual(settings.clip_timing(prefs).human, (12, 5))
+        saved = settings.save_preferences(dict(prefs, human_before="20", bot_after="0"))
+        self.assertEqual(settings.read_preferences(), saved)
+        self.assertEqual(settings.clip_timing(saved).human, (20, 5))
+        for value in ("-1", "0", "1.2", "", "601", "abc"):
+            with self.assertRaises(ValueError):
+                settings.save_preferences(dict(saved, bot_before=value))
+            self.assertEqual(settings.read_preferences(), saved)
+
     def test_invalid_preferences_do_not_overwrite_saved_configuration(self):
         original = settings.save_preferences(dict(title="旧标题"))
-        for bad in (dict(ReplayRoot=str(self.root), Title="wrong fields"),
+        for bad in (dict(download_workers="0"), dict(download_workers="9"), dict(ReplayRoot=str(self.root), Title="wrong fields"),
                     dict(local_root="relative"), dict(replay_root=str(self.source)),
                     dict(template_path=str(self.source)), dict(title="x" * 76 + "{date}")):
             with self.assertRaises(ValueError):
                 settings.save_preferences(bad)
+            self.assertEqual(settings.read_preferences(), original)
+
+    def test_visual_upload_form_round_trip_and_restore(self):
+        original = self.template.read_bytes()
+        path = str(self.template)
+        form = worker.dispatch(dict(op="upload_form", path=path))
+        self.assertEqual(form["tags"], "game")
+        self.assertEqual(form["cover_path"], str(self.cover))
+        form.update(tid="172", tags="和平精英， FPS, FPS", description="开场说明",
+                    up_close_danmu="1", no_reprint="1", dynamic="新视频", section_enabled="1",
+                    collection_mid="123", collection_season_id="456", collection_section_id="789",
+                    collection_title="回放")
+        saved = settings.save_preferences(dict(template_path=path, upload=form))
+        self.assertEqual(settings.upload_form(path, saved["upload"]), form)
+        self.assertNotIn("cover_path", saved["upload"])
+        actual = settings.upload_template()
+        self.assertEqual(actual["tid"], 172)
+        self.assertEqual(actual["tags"], ["和平精英", "FPS"])
+        self.assertTrue(actual["no_reprint"] and actual["up_close_danmu"])
+        self.assertEqual(actual["replay_section"]["section_id"], 789)
+        self.assertEqual(actual["description"], "开场说明")
+        self.assertEqual(actual["dynamic"], "新视频")
+        settings.save_preferences(dict(template_path=path, upload=settings.upload_form(path)))
+        self.assertEqual(settings.upload_template()["tags"], ["game"])
+        self.assertEqual(self.template.read_bytes(), original)
+
+    def test_invalid_visual_upload_form_preserves_previous_settings(self):
+        original = settings.save_preferences(dict(template_path=str(self.template)))
+        for changes in [dict(tid="0"), dict(tags="， ,"), dict(cover_path="missing.jpg"),
+                        dict(original="0"), dict(section_enabled="1"), dict(schedule="not-a-date"),
+                        dict(up_close_reply="1", up_selection_reply="1"), dict(unexpected="x")]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                settings.save_preferences(dict(original, upload=changes))
             self.assertEqual(settings.read_preferences(), original)
 
     def test_template_and_title_default_and_expansion(self):
@@ -83,7 +129,8 @@ class OutputSettingsTests(unittest.TestCase):
         clip_catalog.catalog(folder, movie=movie, files=[])
         with patch.object(all_in_one, "_get_replay_start_time_by_live_key", side_effect=AssertionError("network")):
             preview = worker.dispatch(dict(op="upload_preview", path=str(movie)))
-        self.assertEqual(preview, dict(start=self.start, title="高光 2026-12-27 20:26", description="开场"))
+        self.assertEqual(preview, dict(start=self.start, title="高光 2026-12-27 20:26", description="开场",
+                                       tid=4, tags="game", cover=str(self.cover), original=True, schedule=""))
 
     def test_review_does_not_submit_and_uses_matching_movie_description(self):
         settings.save_preferences(dict(title="高光 {date}", template_path=str(self.template)))

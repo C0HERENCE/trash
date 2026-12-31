@@ -64,7 +64,7 @@ def get_streams(live_info):
     data = _get_json(url)
     return data["data"]["list"]
 
-def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEOUT_SECONDS, stall_seconds=FFMPEG_STALL_SECONDS):
+def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEOUT_SECONDS, stall_seconds=FFMPEG_STALL_SECONDS, *, cancel=None):
     args = [FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
     args += ["-rw_timeout", str(FFMPEG_RW_TIMEOUT_US)]
     args += ["-ss", str(start), "-i", m3u8_url, "-t", str(duration)]
@@ -74,6 +74,8 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
     out_path = Path(output_path)
     last_exc = None
     for attempt in range(1, FFMPEG_RETRIES + 1):
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError()
         print(tr(
             f"[INFO] Exporting clip {clip_name} attempt={attempt}/{FFMPEG_RETRIES} "
             f"start={start:.3f}s duration={duration:.3f}s timeout={timeout}s stall={stall_seconds}s",
@@ -91,7 +93,9 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
         last_grow = started_at
         while True:
             try:
-                _, stderr = proc.communicate(timeout=5)
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError()
+                _, stderr = proc.communicate(timeout=0.4 if cancel is not None else 5)
             except subprocess.TimeoutExpired:
                 now = time.monotonic()
                 try:
@@ -128,11 +132,14 @@ def cut_hls_segment(m3u8_url, start, duration, output_path, timeout=FFMPEG_TIMEO
         if attempt < FFMPEG_RETRIES:
             print(tr(f"[WARN] Export failed for {clip_name} attempt={attempt}/{FFMPEG_RETRIES} elapsed={elapsed:.1f}s err={last_exc}",
                      f"[WARN] 片段 {clip_name} 导出失败（第 {attempt}/{FFMPEG_RETRIES} 次），耗时 {elapsed:.1f} 秒。{last_exc}"))
-            time.sleep(REQUEST_RETRY_DELAY_SECONDS)
+            if cancel is None:
+                time.sleep(REQUEST_RETRY_DELAY_SECONDS)
+            elif cancel.wait(REQUEST_RETRY_DELAY_SECONDS):
+                raise InterruptedError()
     raise RuntimeError(str(last_exc))
 
 
-def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS):
+def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS, *, cancel=None):
     if not input_paths:
         raise RuntimeError(tr("No video segments to join.",
                               "没有可拼接的片段。"))
@@ -148,4 +155,4 @@ def concat_mp4_segments(input_paths, output_path, timeout=FFMPEG_TIMEOUT_SECONDS
     ffmpeg = Path(shutil.which(str(FFMPEG)) or FFMPEG).resolve()
     ffprobe = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
     merge_synced([Path(p) for p in input_paths], Path(output_path), ffmpeg=ffmpeg,
-                 ffprobe=ffprobe, timeout=timeout)
+                 ffprobe=ffprobe, timeout=timeout, cancel_event=cancel)

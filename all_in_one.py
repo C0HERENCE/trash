@@ -299,6 +299,7 @@ def _replay_key_from_folder(name):
         if name.endswith(suffix):
             name = name.removesuffix(suffix)
             break
+    name = re.sub(r"_timing_\d+-\d+(?:_\d+-\d+)?$", "", name)
     return name if name.isdigit() else None
 
 
@@ -382,6 +383,7 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
         cover=str(cover_path),
         tags=tags,
         original=bool(template.get("original", True)),
+        source=template.get("source") or None,
         no_reprint=bool(template.get("no_reprint", False)),
         recreate=bool(template.get("recreate", False)),
         open_elec=bool(template.get("open_elec", False)),
@@ -391,7 +393,7 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
         lossless_music=bool(template.get("lossless_music", False)),
         dolby=bool(template.get("dolby", False)),
         watermark=bool(template.get("watermark", False)),
-        dynamic=None,
+        dynamic=template.get("dynamic") or None,
         delay_time=template.get("delay_time") or None,
     )
 
