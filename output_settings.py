@@ -6,10 +6,11 @@ from pathlib import Path
 import tempfile
 
 from ui_language import tr
+from processing_limits import DEFAULTS as WORKER_DEFAULTS, validate_limits
 
 SETTINGS = Path("desktop_settings.json")
 TIMING_DEFAULTS = {"human_before": "12", "human_after": "5", "bot_before": "5", "bot_after": "2"}
-DEFAULTS = {**TIMING_DEFAULTS, "download_workers": "4"}
+DEFAULTS = {**TIMING_DEFAULTS, **WORKER_DEFAULTS, "download_workers": "4"}
 FIELDS = ("replay_root", "local_root", "template_path", "title", *DEFAULTS)
 
 
@@ -145,6 +146,7 @@ def save_preferences(values):
     prefs = {k: values.get(k, DEFAULTS.get(k, "")).strip() for k in FIELDS}
     clip_timing(prefs)
     download_workers(prefs)
+    validate_limits(prefs)
     changes = values.get("upload", {})
     if not isinstance(changes, dict) or not all(isinstance(v, str) for v in changes.values()):
         raise ValueError(tr("Invalid upload settings.", "投稿设置格式无效。"))

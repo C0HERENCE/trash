@@ -1,4 +1,5 @@
 """从少量计数变化估计营地事件到直播画面的延迟，供简介使用，不改变切点。"""
+from processing_limits import run_stage
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -28,7 +29,7 @@ def consensus(deltas):
 
 
 def calibrate(folder: Path, index):
-    """每场回放抽查少量单次淘汰。只用两条解码线程，不重编码或写入任何视频。"""
+    """每场回放抽查少量单次淘汰。每个样本只用两条解码线程，不重编码或写入任何视频。"""
     candidates = []
     for name, row in sorted(index["clips"].items()):
         kills = [e for e in row["events"] if e["type"] == "淘汰" and not e.get("team") and not e.get("hud")]
@@ -46,23 +47,37 @@ def calibrate(folder: Path, index):
         fallback = [round(i * (len(candidates) - 1) / 6) for i in (1.5, 3.5, 5.5)]
         candidates = [candidates[i] for i in dict.fromkeys(probes + fallback)]
     top = None
-    samples = []
-    for n, (name, row, event, t) in enumerate(candidates):
-        if n >= 7 and (not samples or consensus([d for _, d in samples]) is not None):
-            break
+    for name, *_ in candidates:
+        if (folder / name).is_file():
+            try:
+                top = _top(folder / name)
+                break
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    if top is None:
+        return
+
+    def measure(candidate):
+        name, row, event, t = candidate
         path = folder / name
         if not path.is_file():
-            continue
+            return None
         try:
-            if top is None:
-                top = _top(path)
             rec = SimpleNamespace(path=path, video={"index": 0})
             left, right = max(0, t - 2.5), min(row["duration"], t + 5.0)
             changes = list(_counter_changes(rec, left, right, native=True, top=top, replay=True))
         except (OSError, ValueError, subprocess.SubprocessError):
-            continue
+            return None
         if len(changes) == 1:
-            samples.append((event, changes[0][0] - t))
+            return event, changes[0][0] - t
+
+    samples = [x for x in run_stage("clock", measure, candidates[:7]) if x]
+    for candidate in candidates[7:]:
+        if not samples or consensus([d for _, d in samples]) is not None:
+            break
+        result = measure(candidate)
+        if result:
+            samples.append(result)
     delay = consensus([d for _, d in samples])
     if delay is not None:
         index["delay"] = delay

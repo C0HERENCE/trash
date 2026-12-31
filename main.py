@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import contextmanager
+from copy import copy
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
@@ -24,6 +26,7 @@ from game_for_peace.account import LOGIN_INFO_PATH, get_account_manager
 from game_for_peace.gp_client import GpRequestClient
 from super_highlights import select_events
 from super_settings import DEFAULTS, FIELDS, GROUPS, load_settings, save_settings, super_suffix, validate_settings
+from processing_limits import run_stage, limit
 from ui_language import mode_name, tr
 from weapon_catalog import WEAPON_GROUPS, WEAPON_LABELS
 from tqdm import tqdm
@@ -215,6 +218,22 @@ def _skipped_replay(live_key, reason):
         "live_key": live_key, "output_dir": "", "success_count": 0, "clip_files": [],
         "failed_messages": [], "description_chunks": [], "skipped_reason": reason,
     }
+
+
+@contextmanager
+def role_client(client, role):
+    """A concurrent match has its own role selection, device state and HTTP session."""
+    if limit("battle") == 1:
+        client.account_manager.game_open_id = role["openid"]
+        yield client
+        return
+    account = copy(client.account_manager)
+    account.game_open_id = role["openid"]
+    isolated = GpRequestClient(account)
+    try:
+        yield isolated
+    finally:
+        isolated.session.close()
 
 
 def _extract_wonderful_info(g4p_client, battle: dict, role_id: str, *, settings=None, precise=False):
@@ -508,7 +527,9 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
     if not account_paths:
         raise HighlightPipelineError(tr("No G4P account found. Add an account in g4p_accounts/ first.",
                                         "未找到营地账号，请先在 g4p_accounts/ 中添加账号。"))
-    for account_path in account_paths:
+    def fetch_account(account_path):
+        rows = []
+        success = False
         try:
             print(tr(f"[INFO] Signing in with G4P account {account_path}...", f"[INFO] 正在登录营地账号 {account_path}…"))
             g4p_client = g4p_login(account_path=account_path, interactive=interactive)
@@ -523,8 +544,8 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
                         include_team=bool(settings and settings["team"]["enabled"]),
                         include_classic=not settings or settings["classic"]["enabled"],
                     ):
-                        matched_battles.append((b, role, g4p_client))
-                    queried = True
+                        rows.append((b, role, g4p_client))
+                    success = True
                 except Exception as exc:
                     if not interactive:
                         raise HighlightPipelineError(tr(
@@ -540,6 +561,11 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
                     f"Check the Camp account {account_path.stem} in Accounts.",
                     f"无法登录营地账号 {account_path.stem}，请在账号管理中校验或重新扫码。")) from exc
             print(tr(f"[WARN] G4P sign-in failed for {account_path}: {exc}", f"[WARN] 营地账号 {account_path} 登录失败。{exc}"))
+        return rows, success
+
+    for rows, success in run_stage("battle", fetch_account, account_paths, cancel=cancel):
+        matched_battles.extend(rows)
+        queried |= success
     if not queried:
         raise HighlightPipelineError(tr("Could not get Camp matches. Check the account login status.",
                                         "无法获取营地战绩，请检查账号登录状态。"))
@@ -573,15 +599,27 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
         print(tr(f"[INFO] Replay {live_key} | Matches {len(candidates)}",
                  f"[INFO] 回放 {live_key} | 匹配到 {len(candidates)} 场对局"))
         wonderful_infos = []
-        for b, role, g4p_client in _progress(candidates, show_progress, desc=tr("Finding highlights", "查找精彩镜头"),
-                                            unit=tr("match", "场")):
+        def fetch_detail(candidate):
+            b, role, client = candidate
             try:
-                # 同一账号多角色共用客户端，取回放时切回对应角色。
-                g4p_client.account_manager.game_open_id = role["openid"]
-                info = _extract_wonderful_info(g4p_client, b, role["roleId"], settings=settings)
+                with role_client(client, role) as active:
+                    return _extract_wonderful_info(active, b, role["roleId"], settings=settings)
+            except InterruptedError:
+                raise
             except Exception as exc:
                 print(tr(f"[WARN] Skipping match {b['battleId']}: {exc}", f"[WARN] 跳过对局 {b['battleId']}。{exc}"))
-                continue
+                return None
+
+        def match_progress(done, total):
+            if limit("battle") > 1:
+                print(tr(f"[INFO] Checked matches {done}/{total}", f"[提示] 已核对对局 {done}/{total}"))
+
+        if show_progress and limit("battle") == 1:
+            details = map(fetch_detail, _progress(candidates, True, desc=tr("Finding highlights", "查找精彩镜头"),
+                                                  unit=tr("match", "场")))
+        else:
+            details = run_stage("battle", fetch_detail, candidates, progress=match_progress, cancel=cancel)
+        for info in details:
             if info:
                 # 开播前的余量只用于找对局。切点必须有实际码流覆盖，不能落在断播间隙。
                 events = []

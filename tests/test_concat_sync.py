@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import concat_clips
 import sync_merge
+from processing_limits import processing_limits
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +84,7 @@ class SyncMergeTests(unittest.TestCase):
 
     def test_desktop_progress_reports_real_preparation_and_mux_counts(self):
         events = []
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), processing_limits({"probe_workers": "3", "repair_workers": "2"}):
             result = sync_merge.merge_synced(
                 self.files, self.folder / "desktop.mp4", ffmpeg=FFMPEG, ffprobe=FFPROBE,
                 timeout=45, progress=lambda *event: events.append(event))
@@ -225,7 +226,7 @@ class SyncMergeTests(unittest.TestCase):
         old.parent.mkdir()
         old.write_bytes(b"previous render")
         argv = ["concat_clips.py", "--dir", str(self.folder), "--out", "render.mp4",
-                "--strategy", "reencode", "--cpu-only"]
+                "--strategy", "reencode", "--cpu-only", "--workers", "2"]
         with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
             concat_clips.main()
         self.assertEqual(old.read_bytes(), b"previous render")
