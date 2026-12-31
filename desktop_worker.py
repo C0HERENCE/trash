@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ui_language import menu_session, tr
-from output_settings import read_preferences, save_preferences, upload_template
+from output_settings import clip_timing, download_workers, read_preferences, save_preferences, upload_template
 
 ROOT = Path(__file__).resolve().parent
 BIN = ROOT / "bin"
@@ -24,8 +24,12 @@ MODES = ("human", "all", "super")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+_send_lock = threading.Lock()
+
+
 def send(event, **data):
-    print(json.dumps(dict(event=event, **data), ensure_ascii=False), file=sys.__stdout__, flush=True)
+    with _send_lock:
+        print(json.dumps(dict(event=event, **data), ensure_ascii=False), file=sys.__stdout__, flush=True)
 
 
 def safe_text(text):
@@ -39,15 +43,15 @@ def safe_text(text):
 
 class TaskLog(io.TextIOBase):
     def __init__(self):
-        self.partial = ""
+        self._lines = threading.local()
 
     @property
     def encoding(self):
         return "utf-8"
 
     def write(self, data):
-        lines = (self.partial + data.replace("\r", "\n")).split("\n")
-        self.partial = lines.pop()[-1500:]
+        lines = (getattr(self._lines, "partial", "") + data.replace("\r", "\n")).split("\n")
+        self._lines.partial = lines.pop()[-1500:]
         for line in lines:
             if line.strip() and not line.startswith(("[Cmd]", "====", "----")):
                 send("log", text=safe_text(line))
@@ -269,16 +273,21 @@ def replay(request):
     if not (request.get("keys") or request.get("count")):
         raise ValueError(tr("Select a replay first.", "请选择回放。"))
 
+    prefs = read_preferences()
+    workers = download_workers(prefs)
+
     def progress(key, index, total):
         if cancel.is_set():
             raise InterruptedError()
-        send("progress", text=tr(f"Downloading clips  {index}/{total}", f"下载片段  {index}/{total}"),
-             current=index - 1, total=total)
+        send("progress", text=tr(f"Clips  {index}/{total}  ·  up to {workers} parallel downloads",
+                                 f"已处理片段  {index}/{total}  ·  最多 {workers} 个并行下载"),
+             current=index, total=total)
 
     template = upload_template() if upload else {}
     result = run_highlight_pipeline(False, request.get("keys"), request["mode"],
                                     account_paths=accounts, recent_count=request.get("count"), progress=progress,
-                                    output_root=read_preferences()["replay_root"])
+                                    output_root=prefs["replay_root"], timing=clip_timing(prefs),
+                                    download_workers=workers, cancel=cancel)
     failures = []
     completed = 0
     rows = result["replay_results"]
@@ -311,10 +320,18 @@ def replay(request):
 
 def dispatch(req):
     op = req["op"]
+    if op == "upload_form":
+        from output_settings import upload_form
+        return upload_form(req.get("path", ""))
     if op == "state":
         from desktop_accounts import list_accounts
         prefs = read_preferences()
-        return dict(mode=mode_value(), accounts=list_accounts(), bili=has_bili(), folders=folders(prefs), preferences=prefs,
+        from output_settings import upload_form
+        try:
+            form = upload_form(prefs["template_path"], prefs["upload"])
+        except (ValueError, OSError, TypeError, AttributeError, OverflowError):
+            form = {}
+        return dict(upload_form=form, mode=mode_value(), accounts=list_accounts(), bili=has_bili(), folders=folders(prefs), preferences=prefs,
                     media=all((BIN / exe).is_file() for exe in ("ffmpeg.exe", "ffprobe.exe")))
     if op == "preferences":
         prefs = save_preferences(req["preferences"])
@@ -358,18 +375,33 @@ def dispatch(req):
         from super_dialog import edit_settings
         return dict(saved=edit_settings())
     elif op == "replays":
-        from main import _fetch_bili_replays, _ensure_cookie
-        data = _fetch_bili_replays(_ensure_cookie())
-        return dict(replays=[dict(key=str(r["live_key"]), start=int(r["start_time"]), end=int(r["end_time"]))
-                             for r in data])
+        from main import _fetch_bili_replays, _ensure_cookie, replay_pages
+        from all_in_one import _replay_key_from_folder
+        cancel = cancellation_event()
+        data = replay_pages(_fetch_bili_replays(_ensure_cookie()), cancel=cancel)
+        prefs = read_preferences()
+        root = Path(prefs["replay_root"] or CLIPS).resolve()
+        clips, movies = set(), set()
+        for folder in folders(prefs):
+            if folder["local"] or Path(folder["path"]).parent != root:
+                continue
+            key = _replay_key_from_folder(folder["name"])
+            if folder["count"]:
+                clips.add(key)
+            if folder["movie"]:
+                movies.add(key)
+        return dict(replays=[dict(key=str(r["live_key"]), start=int(r["start_time"]), end=int(r["end_time"]),
+                                  has_clips=str(r["live_key"]) in clips, has_movie=str(r["live_key"]) in movies)
+                             for r in sorted(data, key=lambda item: int(item["start_time"]), reverse=True)])
     elif op == "replay":
         return replay(req)
     elif op == "local":
         import all_in_one as menu
         from local_video import run
         upload = menu._upload_video_path if req.get("upload") is True else None
+        prefs = read_preferences()
         result = run(req["path"], upload_template() if upload else {}, upload, mode=req["mode"], manual=req["manual"],
-                     output_root=read_preferences()["local_root"],
+                     output_root=prefs["local_root"], timing=clip_timing(prefs),
                      account_paths=current_accounts(req), manual_prompt=manual_prompt,
                      on_output=lambda p: send("output", path=str(p)))
         if result:
@@ -399,8 +431,13 @@ def dispatch(req):
         if not start:
             key = menu._replay_key_from_folder(path.parent.name)
             start = (menu._get_replay_start_time_by_live_key(key) if key else None) or int(path.stat().st_mtime)
+        tags = template.get("tags", [])
+        delay = template.get("delay_time")
         preview = dict(title=upload_title(template.get("title"), start),
-                       description=upload_description(path, template), start=start)
+                       description=upload_description(path, template), start=start,
+                       tid=template.get("tid", 4), tags=", ".join(tags) if isinstance(tags, list) else str(tags),
+                       cover=template.get("cover_path", ""), original=bool(template.get("original", True)),
+                       schedule=datetime.fromtimestamp(delay).strftime("%Y-%m-%d %H:%M") if isinstance(delay, int) and delay else "")
         if op == "upload_preview":
             return preview
         if "preview" in req and preview != req["preview"]:

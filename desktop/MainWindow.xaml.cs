@@ -320,8 +320,9 @@ public partial class MainWindow : Window
         var items = data.Value.GetProperty("replays").Deserialize<List<ReplayItem>>(Worker.Json)!;
         if (items.Count == 0) { Report(L("没有可用的直播回放。", "No replays are available."), true); return; }
         foreach (var item in items) item.Selected = picks.Any(p => p.Key == item.Key);
-        var dialog = new Dialog(this, L("选择回放", "Pick replays"),
-            L("按开播时间选择，可多选。每场分别导出。", "Select one or more streams. Each exports separately."));
+        var dialog = new Dialog(this, L("多选直播回放", "Pick replays"),
+            L("按开播时间勾选，每场单独导出。状态按当前保存目录统计，包含其他剪辑模式，已有片段可能不完整。",
+              "Select streams by start time. Local status includes other modes and partial exports in the current folder."));
         dialog.AsReplayPicker(items);
         if (dialog.ShowDialog() != true) return;
         picks = items.Where(r => r.Selected).OrderBy(r => r.Start).ToList();
@@ -332,8 +333,11 @@ public partial class MainWindow : Window
     {
         RecentCount.Visibility = Visibility.Collapsed;
         PickedReplays.Visibility = Visibility.Visible;
+        ChooseReplays.Content = L("修改选择", "Edit selection");
         PickedCount.Text = L($"已选 {picks.Count} 场", $"{picks.Count} selected");
-        CountHint.Text = string.Join("   /   ", picks.Take(2).Select(r => r.Date)) + (picks.Count > 2 ? "  …" : "");
+        CountHint.Text = string.Join("  /  ", picks.Take(3).Select(r =>
+            DateTimeOffset.FromUnixTimeSeconds(r.Start).LocalDateTime.ToString("MM-dd HH:mm")))
+            + (picks.Count > 3 ? "  …" : "");
         CountHint.ToolTip = string.Join("\n", picks.Select(r => r.Date));
         CountHint.Foreground = (Brush)FindResource("Muted");
     }
@@ -341,6 +345,7 @@ public partial class MainWindow : Window
     private void UseRecent(object sender, RoutedEventArgs e)
     {
         picks.Clear();
+        ChooseReplays.Content = L("多选回放", "Pick replays");
         RecentCount.Visibility = Visibility.Visible;
         PickedReplays.Visibility = Visibility.Collapsed;
         CountHint.ToolTip = null;
@@ -572,6 +577,12 @@ public partial class MainWindow : Window
         var title = preview.GetProperty("title").GetString();
         var intro = preview.GetProperty("description").GetString();
         var details = L($"投稿标题  {title}\n模板  {TemplateName}", $"Title  {title}\nTemplate  {TemplateName}");
+        var kind = preview.GetProperty("original").GetBoolean() ? L("自制", "Original") : L("转载", "Repost");
+        var schedule = preview.GetProperty("schedule").GetString();
+        if (string.IsNullOrEmpty(schedule)) schedule = L("立即投稿", "Submit now");
+        details += $"\n{kind}    ·    {L("分区", "Category")} {preview.GetProperty("tid")}    ·    {schedule}"
+                 + $"\n{L("标签", "Tags")}  {preview.GetProperty("tags")}"
+                 + $"\n{L("封面", "Cover")}  {Path.GetFileName(preview.GetProperty("cover").GetString())}";
         var dialog = new Dialog(this, L("确认投稿到 B 站", "Review upload"), details, L("确认投稿", "Submit"));
         if (!string.IsNullOrWhiteSpace(intro)) dialog.AsDescription(intro);
         if (dialog.ShowDialog() != true) return;

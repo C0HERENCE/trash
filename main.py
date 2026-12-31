@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
 import subprocess
@@ -152,6 +153,24 @@ def _collect_recent_battles(g4p_client, query_time: float, roleId: str, page_cou
 def _fetch_bili_replays(cookie_str: str):
     init(cookie_str)
     return get_replay_list()
+
+
+def replay_pages(first, *, wanted=None, cancel=None):
+    """Expand the first page for manual selection, stopping on short or repeated pages."""
+    seen = {}
+    page = 1
+    rows = first
+    while rows:
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError()
+        before = len(seen)
+        for row in rows:
+            seen.setdefault(str(row["live_key"]), row)
+        if len(rows) < 20 or len(seen) == before or (wanted and wanted <= seen.keys()):
+            break
+        page += 1
+        rows = get_replay_list(page=page, page_size=20)
+    return list(seen.values())
 
 
 def _select_target_replays(replays, selected_live_keys):
@@ -326,7 +345,8 @@ def _clip_is_complete(path: Path, expected_duration: float) -> bool:
         return False
 
 
-def _export_highlight_clip(streams: Sequence[dict], replay_start_time: float, start_offset: float, duration: float, output_path: Path):
+def _export_highlight_clip(streams: Sequence[dict], replay_start_time: float, start_offset: float, duration: float, output_path: Path, *, cancel=None):
+    options = {"cancel": cancel} if cancel is not None else {}
     clip_start_time = replay_start_time + start_offset
     clip_end_time = clip_start_time + duration
     parts, gaps = _build_stream_parts(streams, clip_start_time, clip_end_time)
@@ -347,7 +367,7 @@ def _export_highlight_clip(streams: Sequence[dict], replay_start_time: float, st
             part["stream"]["stream"],
             start=part["start_offset"],
             duration=part["duration"],
-            output_path=str(output_path),
+            output_path=str(output_path), **options,
         )
         return
 
@@ -359,10 +379,10 @@ def _export_highlight_clip(streams: Sequence[dict], replay_start_time: float, st
                 part["stream"]["stream"],
                 start=part["start_offset"],
                 duration=part["duration"],
-                output_path=str(tmp_path),
+                output_path=str(tmp_path), **options,
             )
             tmp_paths.append(tmp_path)
-        concat_mp4_segments(tmp_paths, str(output_path))
+        concat_mp4_segments(tmp_paths, str(output_path), **options)
 
 
 def _stream_windows(streams, start, end):
@@ -380,9 +400,68 @@ def _stream_windows(streams, start, end):
     return windows
 
 
+def _download_replay_clips(jobs, streams, start_time, workers, cancel, progress, show_progress):
+    """Yield completed job indices. Only downloads and cache checks run on pool threads."""
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError()
+
+    def download(index):
+        check_cancel()
+        path, start, duration = jobs[index]
+        try:
+            if _clip_is_complete(path, duration):
+                print(tr(f"[INFO] Reusing verified clip: {path.name}",
+                         f"[INFO] 复用已验证的片段 {path.name}"))
+            else:
+                check_cancel()
+                # An interrupted FFmpeg output must never look like a finished cached clip.
+                with TemporaryDirectory(dir=path.parent, prefix=".download_") as tmp:
+                    pending = Path(tmp) / path.name
+                    _export_highlight_clip(streams, start_time, start, duration, pending, cancel=cancel)
+                    check_cancel()
+                    pending.replace(path)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            return str(exc)
+        return None
+
+    def completed():
+        if workers == 1:
+            for i in range(len(jobs)):
+                yield i, download(i)
+            return
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="replay") as pool:
+            pending = {}
+            next_index = 0
+            while next_index < len(jobs) or pending:
+                check_cancel()
+                while next_index < len(jobs) and len(pending) < workers:
+                    pending[pool.submit(download, next_index)] = next_index
+                    next_index += 1
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield pending.pop(future), future.result()
+
+    check_cancel()
+    if progress:
+        progress(0, len(jobs))
+    items = completed()
+    if show_progress:
+        items = tqdm(items, total=len(jobs), ascii=True, desc=tr("Exporting clips", "导出片段"), unit=tr("clip", "段"))
+    for count, result in enumerate(items, 1):
+        check_cancel()
+        if progress:
+            progress(count, len(jobs))
+        yield result
+
+
 def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, mode="all", *,
                            super_settings=None, account_paths=None, recent_count=None, progress=None,
-                           output_root=None) -> dict:
+                           output_root=None, timing=None, download_workers=1, cancel=None) -> dict:
+    if type(download_workers) is not int or not 1 <= download_workers <= 8:
+        raise ValueError(tr("Choose 1–8 downloads.", "并行下载数须为 1 至 8。"))
     if not isinstance(mode, str) or mode not in CLIP_MODES:
         raise HighlightPipelineError(tr("Invalid clip mode.", "剪辑模式无效。"))
     settings = None
@@ -392,7 +471,7 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
         except (ValueError, OSError) as exc:
             raise HighlightPipelineError(tr(f"Check your epic shots settings. {exc}",
                                             f"请检查「超级精彩击杀」的筛选设置。{getattr(exc, 'zh', exc)}")) from exc
-    suffix = super_suffix(settings) if settings else REPLAY_SUFFIXES[mode]
+    suffix = super_suffix(settings) if settings else (timing.suffix(mode) if timing else "") + REPLAY_SUFFIXES[mode]
     print(f"[INFO] {tr('Replay clip mode:', '回放剪辑模式')} {mode_name(mode)}")
     cookie_str = _ensure_cookie()
     try:
@@ -407,6 +486,8 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
             raise HighlightPipelineError(tr("Choose 1–20 recent replays.", "请选择最近 1 至 20 场回放。"))
         target_replays = list(reversed(replays[:recent_count]))
     else:
+        if selected_live_keys and account_paths is not None:
+            replays = replay_pages(replays, wanted=set(map(str, selected_live_keys)), cancel=cancel)
         target_replays = _select_target_replays(replays, selected_live_keys)
         if account_paths is not None and selected_live_keys and len(target_replays) != len(selected_live_keys):
             raise HighlightPipelineError(tr("Replay list changed. Refresh your selection.", "回放列表已变化，请刷新后重新选择。"))
@@ -511,6 +592,9 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
                              and left <= e["event_ts"].timestamp() < right]
                     if settings:
                         batch = select_events(batch, settings, team=info.get("team", False))
+                    elif timing:
+                        timing.apply(batch)
+                    if settings or timing:
                         for event in batch:
                             event["stream_bounds"] = (left - start_time, right - start_time)
                     events.extend(batch)
@@ -544,29 +628,42 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
         cursor = 0.0
         failed_current = []
         clip_files_current = []
-        for index, seg in enumerate(_progress(merged_clips, show_progress, desc=tr("Exporting clips", "导出片段"), unit=tr("clip", "段")), 1):
-            if progress:
-                progress(live_key, index, len(merged_clips))
-            s = round(seg["start"], 3)
-            d = round(seg["end"] - seg["start"], 3)
-            output_path = output_dir / clip_filename(start_time + s, d, seg["events"])
-            try:
-                if _clip_is_complete(output_path, d):
-                    print(tr(f"[INFO] Reusing verified clip: {output_path.name}",
-                             f"[INFO] 复用已验证的片段 {output_path.name}"))
-                else:
-                    _export_highlight_clip(streams, replay_start_time=start_time, start_offset=s,
-                                           duration=d, output_path=output_path)
-                if output_path.is_file():
-                    save_matches(output_dir, wonderful_infos, seg["events"])
-                exported.append({**seg, "file": output_path.name, "duration": d, "edited_start": cursor})
-                cursor += d
-                clip_files_current.append(str(output_path.resolve()))
-            except Exception as exc:
-                msg = f"Could not export {output_path.name}: {exc}"
-                print(tr(f"[WARN] {msg}", f"[WARN] 无法导出片段 {output_path.name}。{exc}"))
+        jobs = []
+        names = set()
+        for index, seg in enumerate(merged_clips):
+            start = round(seg["start"], 3)
+            duration = round(seg["end"] - seg["start"], 3)
+            name = clip_filename(start_time + start, duration, seg["events"])
+            if name in names:
+                # Subsecond cuts can share a rounded timestamp, duration and target.
+                prefix, label = name.rsplit("_", 1)
+                name = f"{prefix}_{index}_{label}"
+            names.add(name)
+            jobs.append((output_dir / name, start, duration))
+
+        report = (lambda done, total: progress(live_key, done, total)) if progress else None
+        errors = {}
+        for i, error in _download_replay_clips(jobs, streams, start_time, download_workers, cancel, report, show_progress):
+            if error is None:
+                try:
+                    save_matches(output_dir, wonderful_infos, merged_clips[i]["events"])
+                except Exception as exc:
+                    error = str(exc)
+            if error is not None:
+                errors[i] = error
+                print(tr(f"[WARN] Could not export {jobs[i][0].name}: {error}",
+                         f"[WARN] 无法导出片段 {jobs[i][0].name}。{error}"))
+
+        # The manifest, timeline and merge inputs must follow replay order, not completion order.
+        for i, (output_path, _, duration) in enumerate(jobs):
+            if i in errors:
+                msg = f"Could not export {output_path.name}: {errors[i]}"
                 failed_current.append(msg)
                 summary_failed.append(msg)
+                continue
+            exported.append({**merged_clips[i], "file": output_path.name, "duration": duration, "edited_start": cursor})
+            cursor += duration
+            clip_files_current.append(str(output_path.resolve()))
 
         # 保留旧片段供断点续传，合并只用本次实际导出的文件。
         (output_dir / "replay_clips.json").write_text(

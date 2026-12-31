@@ -34,6 +34,20 @@ class LocalModeTests(unittest.TestCase):
             self.assertIn(seg["file"], text)
         return text
 
+    def test_independent_timing_and_output_identity(self):
+        from clip_labels import ClipTiming
+        timing = ClipTiming((15, 6), (3, 1))
+        matches = self.matches((20, "击倒", False), (25, "淘汰", True), (65, "淘汰", True))
+        with patch.object(media, "_align_counter"):
+            clips = media.align_events(self.rec, matches, timing=timing)
+        self.assertEqual([(s["start"], s["end"]) for s in clips], [(5, 26), (62, 66)])
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "a.mp4"
+            self.assertNotEqual(local._output_folder(source, "a", timing=timing),
+                                local._output_folder(source, "a"))
+            self.assertEqual(local._output_folder(source, "a", timing=ClipTiming((12, 5), (12, 5))),
+                             local._output_folder(source, "a"))
+
     def test_menu_mode_matching_and_cancel(self):
         with tempfile.TemporaryDirectory() as temp, \
                 patch.object(menu, "CLIP_MODE_PATH", Path(temp) / "mode.json"), \

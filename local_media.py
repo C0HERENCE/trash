@@ -281,7 +281,7 @@ def _align_counter(rec, matches):
                             "画面中的淘汰计数变化与营地事件不符，请检查游戏画面、营地账号和录制时间。"))
 
 
-def align_events(rec: Recording, matches: list[dict], *, mode="all", settings=None) -> list[dict]:
+def align_events(rec: Recording, matches: list[dict], *, mode="all", settings=None, timing=None) -> list[dict]:
     if mode not in CLIP_MODES:
         raise ValueError(tr("Invalid local clip mode.", "本地视频剪辑模式无效。"))
     if mode == "super" and settings is None:
@@ -299,6 +299,8 @@ def align_events(rec: Recording, matches: list[dict], *, mode="all", settings=No
                  and 0 <= e["event_ts"].timestamp() - rec.start < rec.duration]
         if mode == "super":
             batch = select_events(batch, settings, team=match.get("team", False))
+        elif timing:
+            timing.apply(batch)
         if batch:
             selected.append({**match, "events": batch})
     if not selected and mode == "human":

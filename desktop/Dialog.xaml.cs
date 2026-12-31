@@ -50,10 +50,39 @@ public partial class Dialog : Window
 
     public void AsReplayPicker(List<ReplayItem> items)
     {
-        Width = 480;
+        Width = Math.Min(620, Owner.ActualWidth - 48);
         Picks = items;
         Replays.ItemsSource = items;
-        Replays.Visibility = Visibility.Visible;
+        ReplayTools.Visibility = Replays.Visibility = Visibility.Visible;
+        UpdateReplaySelection();
+    }
+
+    private void ChooseReplayBatch(object sender, RoutedEventArgs e)
+    {
+        var action = (string)((Button)sender).CommandParameter;
+        foreach (var row in Picks)
+            row.Selected = action == "all" || (action == "missing" && !row.HasClips && !row.HasMovie);
+        Replays.Items.Refresh();
+        UpdateReplaySelection();
+    }
+
+    private void ReplaySelectionChanged(object sender, RoutedEventArgs e)
+    {
+        // Wait until WPF has written the checkbox state back to the item.
+        Dispatcher.InvokeAsync(UpdateReplaySelection, System.Windows.Threading.DispatcherPriority.DataBind);
+    }
+
+    private void UpdateReplaySelection()
+    {
+        int count = Picks.Count(p => p.Selected);
+        ReplaySummary.Text = L($"已选 {count} / {Picks.Count} 场", $"{count} of {Picks.Count} selected");
+        if (count > 1)
+        {
+            int gaps = Picks.FindLastIndex(p => p.Selected) - Picks.FindIndex(p => p.Selected) + 1 - count;
+            if (gaps > 0) ReplaySummary.Text += L($"  ·  中间有 {gaps} 场未选", $"  ·  {gaps} skipped in between");
+        }
+        Accept.IsEnabled = count > 0;
+        Accept.Content = L($"确认选择 ({count})", $"Select ({count})");
     }
 
     public void AsCalibration(JsonElement data)

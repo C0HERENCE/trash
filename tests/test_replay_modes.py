@@ -2,6 +2,7 @@
 import asyncio
 import json
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack
 from datetime import datetime
@@ -73,6 +74,76 @@ class ReplayModeTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as api:
                 return await api.get(path) if payload is None else await api.post(path, json=payload)
         return asyncio.run(run())
+
+    def test_parallel_export_preserves_order_and_reuses_clips(self):
+        second_finished = threading.Event()
+        finished = []
+        updates = []
+
+        def export(stream, *, start, duration, output_path):
+            if start == 8:
+                if not second_finished.wait(3):
+                    raise AssertionError("second clip did not run in parallel")
+            Path(output_path).write_bytes(b"complete")
+            finished.append(start)
+            if start == 48:
+                second_finished.set()
+
+        self.cut.side_effect = export
+        run = main.run_highlight_pipeline(False, [self.key], "all", download_workers=2,
+                                          progress=lambda key, index, total: updates.append((index, total)))
+        self.assertEqual(finished[0], 48)
+        self.assertEqual(updates, [(0, 3), (1, 3), (2, 3), (3, 3)])
+        self.assertEqual(run["failed_messages"], [])
+        self.assertEqual([Path(p).name for p in run["clip_files"]],
+                         ["clip_1700000008_23_mixed.mp4", "clip_1700000048_17_bot.mp4", "clip_1700000078_17_human.mp4"])
+        self.cut.reset_mock()
+        with patch.object(main, "_clip_is_complete", return_value=True):
+            again = main.run_highlight_pipeline(False, [self.key], "all", download_workers=3)
+        self.cut.assert_not_called()
+        self.assertEqual(again["clip_files"], run["clip_files"])
+
+    def test_parallel_failure_isolated_and_cancel_stops_new_work(self):
+        def export(stream, *, start, duration, output_path):
+            Path(output_path).write_bytes(b"partial")
+            if start == 48:
+                raise RuntimeError("failed")
+        self.cut.side_effect = export
+        run = main.run_highlight_pipeline(False, [self.key], "all", download_workers=2)
+        self.assertEqual(len(run["failed_messages"]), 1)
+        self.assertEqual(len(run["clip_files"]), 2)
+        folder = Path(run["clip_files"][0]).parent
+        self.assertFalse((folder / "clip_1700000048_17_bot.mp4").exists())
+        self.assertFalse(list(folder.glob(".download_*")))
+        cancel = threading.Event()
+        def stop(*args, **kwargs):
+            cancel.set()
+            raise InterruptedError()
+        with patch.object(main, "_export_highlight_clip", side_effect=stop) as cut:
+            with self.assertRaises(InterruptedError):
+                main.run_highlight_pipeline(False, [self.key], "all", download_workers=2, cancel=cancel)
+            self.assertLessEqual(cut.call_count, 2)
+
+    def test_picker_pages_stop_at_repeats_and_export_older_selection(self):
+        rows = [dict(live_key=str(i)) for i in range(20, 40)]
+        with patch.object(main, "get_replay_list", return_value=rows) as fetch:
+            self.assertEqual(main.replay_pages(rows), rows)
+            fetch.assert_called_once()
+        with patch.object(main, "_fetch_bili_replays", return_value=rows), \
+                patch.object(main, "get_replay_list", return_value=self.replays) as fetch:
+            # Only the second page contains this replay.
+            result = main.replay_pages(rows, wanted={self.key})
+            self.assertEqual(main._select_target_replays(result, [self.key]), [self.replays[0]])
+            fetch.assert_called_once_with(page=2, page_size=20)
+
+    def test_per_target_replay_windows(self):
+        from clip_labels import ClipTiming
+        from all_in_one import _replay_key_from_folder
+        timing = ClipTiming((15, 6), (3, 1))
+        result = main.run_highlight_pipeline(False, [self.key], "all", timing=timing)["replay_results"][0]
+        self.assertEqual([(c.kwargs["start"], c.kwargs["duration"]) for c in self.cut.call_args_list],
+                         [(5, 23), (57, 4), (75, 21)])
+        self.assertEqual(_replay_key_from_folder(Path(result["output_dir"]).name), self.key)
 
     def test_human_before_merge_and_all_categories(self):
         human = main.run_highlight_pipeline(False, [self.key], "human")["replay_results"][0]
@@ -215,7 +286,11 @@ class ReplayModeTests(unittest.TestCase):
             folder = self.root / f"{name}_human_only"
             folder.mkdir()
             (folder / "clips_all.mp4").touch()
-        self.cut.side_effect = [OSError("中断"), None]
+        def interrupted(stream, **kwargs):
+            if kwargs["start"] == 8:
+                raise OSError("中断")
+            self.export(stream, **kwargs)
+        self.cut.side_effect = interrupted
         with patch.object(menu, "_run_concat") as concat, patch.object(menu, "_upload_video_path") as upload, \
                 patch.object(menu.alert, "send_alert") as alert, patch.object(menu, "_load_template", return_value={}):
             self.assertEqual(menu._run_all_in_one_for_replays(["2"], "human"), 1)

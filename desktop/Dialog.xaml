@@ -38,11 +38,18 @@
                         </Border>
                         <TextBlock x:Name="ScanState" Style="{StaticResource OptionalText}" TextAlignment="Center" TextWrapping="Wrap" Foreground="{StaticResource Focus}" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite"/>
                     </StackPanel>
+                    <DockPanel x:Name="ReplayTools" Visibility="Collapsed" Margin="0,10,0,0">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '清空', 'Clear'}" Click="ChooseReplayBatch" CommandParameter="clear"/>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '全选', 'All'}" Click="ChooseReplayBatch" CommandParameter="all"/>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Content="{h:T '只选未导出', 'No exports'}" Click="ChooseReplayBatch" CommandParameter="missing"/>
+                        <TextBlock x:Name="ReplaySummary" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    </DockPanel>
                     <ListBox x:Name="Replays" Visibility="Collapsed" Margin="0,8,0,0" MaxHeight="320" AutomationProperties.Name="{h:T '可选直播回放', 'Available replays'}">
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <CheckBox IsChecked="{Binding Selected, Mode=TwoWay}" AutomationProperties.Name="{Binding Date}">
+                                <CheckBox IsChecked="{Binding Selected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Checked="ReplaySelectionChanged" Unchecked="ReplaySelectionChanged" HorizontalContentAlignment="Stretch" AutomationProperties.Name="{Binding Date}">
                                     <DockPanel Margin="8,0,0,0">
+                                        <TextBlock DockPanel.Dock="Right" Text="{Binding ExportState}" Width="118" TextAlignment="Right" Foreground="{StaticResource Focus}" VerticalAlignment="Center"/>
                                         <TextBlock DockPanel.Dock="Right" Text="{Binding Length}" Foreground="{StaticResource Sub}" VerticalAlignment="Center"/>
                                         <StackPanel>
                                             <TextBlock Text="{Binding Date}" FontSize="14" FontWeight="SemiBold"/>

@@ -1,10 +1,32 @@
 """B 站回放和本地录像共用的剪辑模式、片段命名和时间对照表。"""
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
 
 from ui_language import tr
 
 BEFORE, AFTER = 12, 5
+
+
+
+@dataclass(frozen=True)
+class ClipTiming:
+    human: tuple[int, int]
+    bot: tuple[int, int]
+
+    def apply(self, events):
+        for event in events:
+            before, after = self.bot if event.get("target_is_ai") is True else self.human
+            event.update(pad_before=before, pad_after=after)
+
+    def suffix(self, mode):
+        # Keep existing plans and upload receipts usable for the original durations.
+        pairs = [self.human] if mode == "human" else [self.human, self.bot]
+        if mode == "super" or all(pair == (BEFORE, AFTER) for pair in pairs):
+            return ""
+        return "_timing_" + "_".join(f"{a}-{b}" for a, b in pairs)
+
+
 CLIP_MODES = {"human": "Human players only", "all": "All (human players and bots)",
               "super": "epic shots"}
 REPLAY_SUFFIXES = {"human": "_human_only", "all": "_all"}

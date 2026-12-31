@@ -68,6 +68,7 @@ public sealed class ClipCheckBox : CheckBox
 
 public sealed class Snapshot
 {
+    public Dictionary<string, string> UploadForm { get; set; } = new();
     public Preferences Preferences { get; set; } = new();
     public string? Mode { get; set; }
     public bool Bili { get; set; }
@@ -78,6 +79,12 @@ public sealed class Snapshot
 
 public sealed class Preferences
 {
+    public Dictionary<string, string> Upload { get; set; } = new();
+    public string DownloadWorkers { get; set; } = "4";
+    public string HumanBefore { get; set; } = "12";
+    public string HumanAfter { get; set; } = "5";
+    public string BotBefore { get; set; } = "5";
+    public string BotAfter { get; set; } = "2";
     public string ReplayRoot { get; set; } = "";
     public string LocalRoot { get; set; } = "";
     public string TemplatePath { get; set; } = "";
@@ -108,6 +115,9 @@ public sealed class ReplayItem
     public long Start { get; set; }
     public long End { get; set; }
     public bool Selected { get; set; }
+    public bool HasClips { get; set; }
+    public bool HasMovie { get; set; }
+    public string ExportState => HasMovie ? L("已有成片", "Merged") : HasClips ? L("已有片段", "Clips saved") : L("未找到导出", "No export found");
     public string Date => DateTimeOffset.FromUnixTimeSeconds(Start).LocalDateTime.ToString("yyyy-MM-dd   HH:mm");
     public string Length => End > Start ? TimeSpan.FromSeconds(End - Start).ToString(@"hh\:mm\:ss") : "—";
 }

@@ -73,6 +73,19 @@ class DesktopWorkerTests(unittest.TestCase):
         with self.assertRaises(main.HighlightPipelineError):
             main.run_highlight_pipeline(False, ["2", "missing"], account_paths=[self.qq])
 
+    def test_picker_marks_local_clips_and_movies(self):
+        self.stack.enter_context(patch.object(worker, "CLIPS", self.folder.parent))
+        folder = self.folder.parent / "123_timing_12-5_5-2_all"
+        folder.mkdir()
+        (folder / "clip_1700000000_12_bot.mp4").write_bytes(b"test")
+        (folder / "clips_all.mp4").write_bytes(b"test")
+        rows = [dict(live_key=k, start_time=k, end_time=k+5) for k in (123, 456)]
+        with patch.object(main, "_ensure_cookie", return_value=""), \
+                patch.object(main, "_fetch_bili_replays", return_value=rows):
+            picks = worker.dispatch(dict(op="replays"))["replays"]
+        self.assertEqual([(r["key"], r["has_clips"], r["has_movie"]) for r in picks],
+                         [("456", False, False), ("123", True, True)])
+
     def test_replay_upload_uses_current_result_only_if_explicit(self):
         pipeline = self.stack.enter_context(patch.object(main, "run_highlight_pipeline",
                                                         return_value=dict(replay_results=self.rows, success_count=1)))
@@ -81,6 +94,7 @@ class DesktopWorkerTests(unittest.TestCase):
         result = worker.dispatch(self.request)
         self.assertEqual(result["completed"], 1)
         self.assertEqual(pipeline.call_args.kwargs["account_paths"], [self.qq])
+        self.assertEqual(pipeline.call_args.kwargs["download_workers"], 4)
         self.assertEqual(merge.call_args.args[1], "sync")
         self.upload.assert_not_called()
         worker.dispatch({**self.request, "upload": True})

@@ -266,12 +266,14 @@ def _write(path, data):
 
 
 def _output_folder(source, fingerprint, *, mode="all", settings=None, calibration=None, account_paths=None,
-                   output_root=None):
+                   output_root=None, timing=None):
     # 都剪辑沿用旧目录，保留旧版成片和投稿回执。
     root = Path(output_root) if output_root else source.parent
     stem = source.stem + (REPLAY_SUFFIXES["human"] if mode == "human" else "")
     if mode == "super":
         stem += super_suffix(settings or load_settings())
+    if timing:
+        stem += timing.suffix(mode)
     if account_paths is not None:
         # 切换营地账号后不能复用另一组角色的自动剪辑或投稿回执。
         ids = sorted(str(get_account_manager(path=p).login_info["userId"]) for p in account_paths)
@@ -279,7 +281,7 @@ def _output_folder(source, fingerprint, *, mode="all", settings=None, calibratio
     if calibration:
         identity = json.dumps(calibration, sort_keys=True).encode("utf-8")
         stem += "_manual_" + hashlib.sha256(identity).hexdigest()[:12]
-    elif mode == "human" and account_paths is None:
+    elif mode == "human" and account_paths is None and not timing:
         legacy_stem = source.stem + LEGACY_REPLAY_SUFFIXES["human"]
         for name in (legacy_stem, f"{legacy_stem}_{fingerprint[:10]}"):
             legacy = root / name
@@ -307,7 +309,7 @@ def _output_folder(source, fingerprint, *, mode="all", settings=None, calibratio
     return root / f"{stem}_{fingerprint[:10]}"
 
 
-def _prepare(source, folder, fingerprint, *, mode="all", settings=None, manual_input=None, account_paths=None):
+def _prepare(source, folder, fingerprint, *, mode="all", settings=None, manual_input=None, account_paths=None, timing=None):
     options = dict(settings=settings) if settings else {}
     if manual_input:
         rec, matches = manual_input
@@ -317,6 +319,8 @@ def _prepare(source, folder, fingerprint, *, mode="all", settings=None, manual_i
     print(f"{tr('[INFO]', '[提示]')} {tr(CLOCK_LABELS.get(rec.clock, rec.clock), rec.clock)} | "
           f"{tr('Start', '开录时间')} {datetime.fromtimestamp(rec.start):%Y-%m-%d %H:%M:%S} | "
           f"{tr('Duration', '时长')} {format_time(rec.duration)}")
+    if timing:
+        options["timing"] = timing
     segments = align_events(rec, matches, mode=mode, **options)
     with tempfile.TemporaryDirectory(dir=folder.parent, prefix=".local_cut_") as temp:
         work = Path(temp) / "result"
@@ -431,7 +435,7 @@ class LocalSubmission:
 
 
 def run(source, template, upload, *, mode="all", manual=False, account_paths=None, manual_prompt=None, on_output=None,
-        output_root=None):
+        output_root=None, timing=None):
     if mode not in CLIP_MODES:
         raise ValueError(tr("Invalid local clip mode.", "本地视频剪辑模式无效。"))
     source = Path(source).resolve(strict=True)
@@ -454,6 +458,8 @@ def run(source, template, upload, *, mode="all", manual=False, account_paths=Non
             return 0
         manual_input = (rec, matches)
         calibration = rec.calibration
+    if timing and mode != "super":
+        options["timing"] = timing
     fingerprint = _sha256(source)
     folder = _output_folder(source, fingerprint, mode=mode, calibration=calibration, account_paths=account_paths,
                             output_root=output_root, **options)
