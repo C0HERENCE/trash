@@ -1,13 +1,14 @@
 import base64
 import html
 import io
+import json
 import random
 import re
 import secrets
 import sys
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from pyqrcode import QRCode
@@ -15,7 +16,7 @@ from pyqrcode import QRCode
 from console_output import supports_qr_blocks
 from g4p_accounts import make_account_path
 from game_for_peace.account import get_account_manager
-from game_for_peace.gp_client import GpRequestClient
+from game_for_peace.gp_client import GpRequestClient, QQCallbackError
 from ui_language import tr
 
 QQ_ACCOUNT_NAME = "qq"
@@ -73,6 +74,10 @@ def save_qr_image(qr_data, path):
     raw = base64.b64decode(code)
     Path(path).write_bytes(raw)
     return Path(path)
+
+
+class QQSignInError(RuntimeError):
+    """Safe to display. Never include callback URLs or server response bodies."""
 
 
 class LoginCancelled(RuntimeError):
@@ -148,11 +153,18 @@ def qq_login_complete(client:GpRequestClient, account, params, *, cancel=None):
     """用户扫码确认后完成营地登录。"""
     _check_cancel(cancel)
     access_token = params.get("access_token", "")
-    openid = params.get("openid") or client.fetch_qq_openid(access_token)
+    try:
+        openid = params.get("openid") or client.fetch_qq_openid(access_token)
+    except RuntimeError:
+        raise QQSignInError(tr("QQ did not return a user ID.", "QQ 授权成功，但未获取到用户标识。")) from None
     _check_cancel(cancel)
     client.get_personal_auth_qq(openid, access_token)
     _check_cancel(cancel)
-    info = client.qq_login(openid, access_token, pay_token=params.get("pay_token", ""), extra=params)
+    try:
+        info = client.qq_login(openid, access_token, pay_token=params.get("pay_token", ""), extra=params)
+    except (ValueError, RuntimeError):
+        raise QQSignInError(tr("Camp rejected QQ sign-in. Check your account in the Camp app.",
+                               "QQ 授权成功，但营地登录失败。请在和平营地 App 检查账号状态。")) from None
     _check_cancel(cancel)
     info["loginType"] = "qqconnect"  # 营地端的 QQ loginType 原值；AccountManager 读取时映射为 qq
     account.save_login_info(info)
@@ -223,6 +235,61 @@ def qq_qr_login_flow(client:GpRequestClient, account, timeout=180, *, on_qr=None
     """
     with requests.Session() as session:
         return _qq_scan(client, account, session, timeout, on_qr, cancel, on_status)
+
+
+def _qq_callback_url(session, url, cancel):
+    """Follow only QQ login redirects. Leave the final app URI to the OAuth parser."""
+    allowed = {"ptlogin2.qq.com", "xui.ptlogin2.qq.com", "ssl.ptlogin2.qq.com",
+               "graph.qq.com", "graph.z.qq.com", "connect.qq.com", "ptlogin2.graph.qq.com",
+               "ssl.ptlogin2.graph.qq.com", "imgcache.qq.com"}
+    for _ in range(5):
+        _check_cancel(cancel)
+        uri = urlparse(url)
+        if uri.scheme != "https":
+            return url
+        host = uri.hostname or ""
+        if uri.netloc.lower() not in (host, host + ":443") or host not in allowed:
+            site = host if re.fullmatch(r"[a-z0-9.-]{1,70}\.qq\.com", host) else "unknown"
+            raise QQSignInError(tr(f"Unexpected QQ sign-in site ({site}).", f"未识别的 QQ 登录站点（{site}），已停止跳转。"))
+        if host == "imgcache.qq.com":
+            # QQ mobile proxy.htm resolves its one-time redirect key via JSONP.
+            # Parse only the data. Never execute a server-supplied script.
+            if uri.path != "/open/connect/widget/mobile/login/proxy.htm":
+                raise QQSignInError(tr("Unexpected QQ relay page.", "QQ 中转页地址不匹配。"))
+            fields = parse_qs("&".join((uri.query, uri.fragment.lstrip("?"))))
+            keys = fields.get("redirect_uri_key", [])
+            if len(keys) != 1:
+                raise QQSignInError(tr("Invalid QQ relay parameters.", "QQ 中转参数缺失或重复。"))
+            reply = session.get("https://openmobile.qq.com/oauth2.0/m_get_redirect_url",
+                                params={"keystr": keys[0]}, headers={"Referer": "https://imgcache.qq.com/"},
+                                allow_redirects=False, timeout=15)
+            _check_cancel(cancel)
+            raw = reply.text.strip().lstrip("\ufeff")
+            wrapper = re.fullmatch(r"_Callback\s*\((.*)\)\s*;?", raw, re.S)
+            try:
+                data = json.loads(wrapper[1] if wrapper else raw)
+            except ValueError:
+                data = None
+            if not isinstance(data, dict) or str(data.get("ret")) != "0" or not isinstance(data.get("url"), str):
+                raise QQSignInError(tr("QQ could not resolve this authorization. Request a fresh code.",
+                                       "QQ 未能返回本次授权结果，请重新获取二维码。"))
+            return data["url"]
+        response = session.get(url, allow_redirects=False, timeout=15)
+        _check_cancel(cancel)
+        if not response.is_redirect:
+            match = re.search(r"""(?:location(?:\.href)?\s*=|location\.replace\()\s*["'](auth://www\.qq\.com[^"'\s<>]*)["']""",
+                              response.text)
+            if match:
+                return match[1]
+            page = uri.path.rsplit("/", 1)[-1]
+            if not re.fullmatch(r"[a-zA-Z_-]{1,28}\.html?", page):
+                page = "web"
+            raise QQSignInError(tr(f"QQ did not redirect back to the app ({page}).",
+                                   f"QQ 页面未跳回应用（{page}），请检查手机上的授权提示。"))
+        url = urljoin(url, response.headers["Location"])
+        if urlparse(url).scheme == "auth":
+            return url
+    raise QQSignInError(tr("Too many QQ sign-in redirects.", "QQ 登录跳转次数过多，请重试。"))
 
 
 def _qq_scan(client, account, session, timeout, on_qr, cancel, on_status):
@@ -307,7 +374,7 @@ def _qq_scan(client, account, session, timeout, on_qr, cancel, on_status):
         poll = session.get("https://xui.ptlogin2.qq.com/ssl/ptqrlogin", params=poll_params,
                            headers={"Referer": xlogin_url}, timeout=15)
         _check_cancel(cancel)
-        parts = re.findall(r"'([^']*)'", poll.text)
+        parts = re.findall(r"'((?:\\.|[^'\\])*)'", poll.text)
         code = parts[0] if parts else ""
         if code == "0":
             redirect_url = parts[2] if len(parts) > 2 else ""
@@ -330,9 +397,24 @@ def _qq_scan(client, account, session, timeout, on_qr, cancel, on_status):
     if on_status:
         on_status("confirming")
     _check_cancel(cancel)
-    params = client.parse_qq_redirect(redirect_url)
+    redirect_url = _qq_callback_url(session, redirect_url, cancel)
+    try:
+        params = client.parse_qq_redirect(redirect_url)
+    except QQCallbackError as exc:
+        reason = {
+            "https": tr("QQ returned a web page instead of app authorization.", "QQ 返回了网页跳转地址，未完成应用授权。"),
+            "address": tr("Unexpected QQ callback address.", "QQ 授权回调地址不匹配。"),
+            "denied": tr("QQ did not grant authorization.", "QQ 未同意应用授权。"),
+            "missing": tr("QQ did not return authorization data.", "QQ 回调中缺少授权信息。"),
+            "duplicate": tr("Ambiguous QQ authorization data.", "QQ 返回了重复的授权参数。"),
+        }
+        raise QQSignInError(reason[str(exc)]) from None
+    except ValueError:
+        raise QQSignInError(tr("Invalid QQ authorization callback. Request another code.",
+                               "QQ 授权回调格式无效，请重新获取二维码。")) from None
     if params.get("state") != state:
-        raise RuntimeError("QQ 授权结果与本次请求不匹配，请重新登录。")
+        raise QQSignInError(tr("QQ authorization did not match this code.",
+                               "QQ 授权结果与本次二维码不匹配，请关闭其他登录窗口后重试。"))
     info = qq_login_complete(client, account, params, cancel=cancel)
     if on_qr is None:
         print(tr("login success. info cached.", "营地登录成功，已保存登录信息。") + (' (' + nickname + ')' if nickname else ''))

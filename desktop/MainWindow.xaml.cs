@@ -597,6 +597,20 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void DeleteAccount(object sender, RoutedEventArgs e)
+    {
+        var row = (CampAccount)((Button)sender).DataContext;
+        if (busy || !state.Accounts.Contains(row) ||
+            !Confirm(L("删除本地营地账号？", "Delete local Camp account?"),
+                $"{row.Title} ({row.Provider})\n{row.Key}\n\n" +
+                L("将永久删除本地登录文件，不可撤销。游戏账号和视频会保留。",
+                  "Permanently delete the local sign-in file? Your game account and videos will be kept."),
+                L("确认删除", "Delete"))) return;
+        var result = await Run(new { op = "delete_account", key = row.Key }, L("正在删除账号…", "Deleting account…"));
+        await Refresh(false);
+        if (result != null) Report(L($"已删除本地账号「{row.Name}」。", $"Deleted local account {row.Name}."));
+    }
+
     private async void CheckAccount(object sender, RoutedEventArgs e)
     {
         var row = (CampAccount)((Button)sender).DataContext;
