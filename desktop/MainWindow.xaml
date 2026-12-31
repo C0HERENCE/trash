@@ -1,0 +1,580 @@
+<Window x:Class="Highlights.MainWindow" x:Name="Shell"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:h="clr-namespace:Highlights"
+    Title="{h:T '和平精英精彩集锦 · G4P Highlights', 'G4P Highlights'}" Icon="G4P.ico"
+    Background="{StaticResource Canvas}" Foreground="{StaticResource Ink}" FontFamily="{StaticResource Font}"
+    FontSize="14" TextOptions.TextFormattingMode="Display" UseLayoutRounding="True"
+    Width="880" Height="548" MinWidth="880" MinHeight="548" WindowStartupLocation="CenterScreen"
+    Loaded="WindowLoaded" Closing="WindowClosing" StateChanged="WindowStateChanged">
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="48" CornerRadius="0" GlassFrameThickness="0" ResizeBorderThickness="6" UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+    <Window.Resources>
+        <Style x:Key="Placeholder" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="11,0"/>
+            <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Style.Triggers><DataTrigger Binding="{Binding Text}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
+        </Style>
+        <Style x:Key="NavLabel" TargetType="TextBlock" BasedOn="{StaticResource Label}">
+            <Setter Property="Margin" Value="12,12,0,5"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
+        <DataTemplate x:Key="FolderLine" DataType="{x:Type h:ClipFolder}">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Border Width="76" Height="43" Background="{StaticResource Canvas}" CornerRadius="6" ClipToBounds="True">
+                    <Grid>
+                        <Path Style="{StaticResource Glyph}" Data="{StaticResource Film}" Stroke="{StaticResource Muted}"/>
+                        <Image Tag="{Binding Sample}" Stretch="UniformToFill" Loaded="LoadPreview" IsVisibleChanged="PreviewVisible" DataContextChanged="PreviewContext" AutomationProperties.Name="{h:T '片段预览', 'Clip thumbnail'}">
+                            <Image.Clip><RectangleGeometry Rect="0,0,76,43" RadiusX="6" RadiusY="6"/></Image.Clip>
+                        </Image>
+                        <Border Background="#EA111822" CornerRadius="4" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                Margin="3" Padding="4,1" Visibility="{Binding HasMovie, Converter={StaticResource VisibleIf}}">
+                            <TextBlock Foreground="{StaticResource Success}" FontWeight="SemiBold" FontSize="11" Text="{h:T '已合并', 'Merged'}"/>
+                        </Border>
+                    </Grid>
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0,8,0">
+                    <TextBlock Text="{Binding TimeText}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding Name}" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding CountText}" HorizontalAlignment="Right" FontWeight="SemiBold"/>
+                    <TextBlock Text="{Binding SizeText}" Foreground="{StaticResource Muted}" FontSize="12" Margin="0,2,0,0" HorizontalAlignment="Right"/>
+                </StackPanel>
+            </Grid>
+        </DataTemplate>
+        <Style x:Key="RecentButton" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Hit" Background="Transparent" BorderThickness="1" CornerRadius="6" Padding="6,4">
+                            <DockPanel>
+                                <Path DockPanel.Dock="Right" Data="{StaticResource More}" Style="{StaticResource Glyph}" Width="12" Height="12" Stroke="{StaticResource Muted}" Margin="10,0,0,0"/>
+                                <ContentPresenter/>
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Hit" Property="Background" Value="{StaticResource Shade}"/></Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Hit" Property="BorderBrush" Value="{StaticResource Focus}"/></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Hit" Property="Opacity" Value=".7"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Grid x:Name="Frame">
+        <Grid x:Name="Base">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="156"/><ColumnDefinition/></Grid.ColumnDefinitions>
+            <Grid.RowDefinitions><RowDefinition Height="56"/><RowDefinition/><RowDefinition Height="44"/></Grid.RowDefinitions>
+            <Border Grid.RowSpan="3" Background="{StaticResource Rail}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0"/>
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="17,0,0,0">
+                <Viewbox Width="32" Height="32">
+                    <Canvas Width="64" Height="64">
+                        <Rectangle Width="64" Height="64" RadiusX="15" RadiusY="15" Fill="{StaticResource Shade}"/>
+                        <Path Fill="{StaticResource Action}" Data="M13,16 Q13,11 18,13 L50,29 Q56,32 50,35 L18,51 Q13,53 13,48 V38 L26,32 13,26 Z"/>
+                        <Path Fill="{StaticResource Ink}" Data="M13,16 Q13,11 18,13 L30,19 23,31 13,26 Z"/>
+                        <Path Fill="{StaticResource Shade}" Data="M25,32 L31,29 40,33 31,38 25,35 Z"/>
+                    </Canvas>
+                </Viewbox>
+                <StackPanel Margin="10,0,0,0" VerticalAlignment="Center">
+                    <TextBlock Text="{h:T '高光剪辑', 'Highlights'}" FontSize="17" FontWeight="Bold"/>
+                    <TextBlock Text="G4P STUDIO" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource Muted}" Margin="1,1,0,0"/>
+                </StackPanel>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Panel.ZIndex="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,5,0">
+                <Border Width="1" Height="18" Background="{StaticResource Line}" Margin="0,0,8,0"/>
+                <Button Style="{StaticResource CaptionButton}" Tag="{StaticResource Minimize}" AutomationProperties.Name="{h:T '最小化', 'Minimize'}" Click="MinimizeClick"/>
+                <Button x:Name="MaximizeButton" Style="{StaticResource CaptionButton}" Tag="{StaticResource Maximize}" AutomationProperties.Name="{h:T '最大化或还原', 'Maximize or restore'}" Click="MaximizeClick"/>
+                <Button Tag="{StaticResource Close}" AutomationProperties.Name="{h:T '关闭窗口', 'Close window'}" Click="CloseClick">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource CaptionButton}">
+                            <Style.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#C42B35"/><Setter Property="Foreground" Value="White"/></Trigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                </Button>
+            </StackPanel>
+
+            <DockPanel Grid.Row="1" Margin="10,0,10,0" x:Name="Navigation">
+                <StackPanel>
+                    <TextBlock Style="{StaticResource NavLabel}" Text="{h:T '工作区', 'WORKSPACE'}"/>
+                    <RadioButton x:Name="NavReplay" Style="{StaticResource Nav}" Tag="{StaticResource Replay}" Content="{h:T '回放剪辑', 'Live replays'}" Click="Navigate"/>
+                    <RadioButton x:Name="NavLocal" Style="{StaticResource Nav}" Tag="{StaticResource Film}" Content="{h:T '本地录像', 'Recordings'}" Click="Navigate"/>
+                    <RadioButton x:Name="NavMerge" Style="{StaticResource Nav}" Tag="{StaticResource Join}" Content="{h:T '片段合并', 'Merge clips'}" Click="Navigate"/>
+                    <RadioButton x:Name="NavUpload" Style="{StaticResource Nav}" Tag="{StaticResource Upload}" Content="{h:T '视频投稿', 'Upload'}" Click="Navigate"/>
+                    <TextBlock Style="{StaticResource NavLabel}" Margin="12,18,0,5" Text="{h:T '管理', 'MANAGE'}"/>
+                    <RadioButton x:Name="NavAccounts" Style="{StaticResource Nav}" Tag="{StaticResource Users}" Content="{h:T '账号管理', 'Accounts'}" Click="Navigate"/>
+                    <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="{StaticResource Settings}" Content="{h:T '设置', 'Settings'}" Click="Navigate"/>
+                </StackPanel>
+            </DockPanel>
+            <Button Grid.Row="2" Tag="{StaticResource Folder}" Content="{h:T '打开片段目录', 'Clips folder'}" Style="{StaticResource Flat}" HorizontalContentAlignment="Left"
+                    Padding="11,0" Margin="10,2,10,6" Click="ClipsClick"/>
+
+            <Grid Grid.RowSpan="2" Grid.Column="1" Margin="16,0,16,12" x:Name="Workspace">
+                <Grid.RowDefinitions><RowDefinition Height="56"/><RowDefinition/></Grid.RowDefinitions>
+                <DockPanel Margin="0,0,136,0">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" WindowChrome.IsHitTestVisibleInChrome="True">
+                        <Button x:Name="CampButton" Tag="{StaticResource Users}" Click="AccountsClick" AutomationProperties.Name="{h:T '切换营地账号', 'Switch Camp account'}"/>
+                        <Button x:Name="BiliButton" Margin="8,0,0,0" Click="ManageBili" ToolTip="{h:T '管理 B 站登录信息', 'Manage Bilibili sign-in'}"/>
+                    </StackPanel>
+                    <TextBlock x:Name="PageTitle" Style="{StaticResource PageTitle}" Text="{h:T '回放剪辑', 'Live replays'}"/>
+                </DockPanel>
+
+                <!-- Replays and recordings share one set of edit controls. -->
+                <Grid Grid.Row="1" x:Name="EditPage">
+                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition Width="270"/></Grid.ColumnDefinitions>
+                    <Grid x:Name="ReplayPage">
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="12"/><RowDefinition/></Grid.RowDefinitions>
+                        <Border Style="{StaticResource Card}" Padding="16,9,16,12">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                                    <GradientStop Color="#292535" Offset="0"/>
+                                    <GradientStop Color="#1B1F2A" Offset=".92"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                            <StackPanel>
+                                <DockPanel>
+                                    <Button x:Name="ChooseReplays" DockPanel.Dock="Right" Margin="8,0,-8,0" Style="{StaticResource Link}" Tag="{StaticResource Calendar}"
+                                            Content="{h:T '按日期选择', 'Pick replays'}" Click="ReplaysClick"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Style="{StaticResource Glyph}" Data="{StaticResource Replay}" Stroke="{StaticResource Accent}" Width="18" Height="18" Margin="0,0,9,0"/>
+                                        <TextBlock Style="{StaticResource Heading}" Text="{h:T 'B 站直播回放', 'Bilibili replays'}"/>
+                                    </StackPanel>
+                                </DockPanel>
+                                <StackPanel x:Name="RecentCount" Orientation="Horizontal" Margin="0,6,0,0">
+                                    <TextBlock VerticalAlignment="Center" Text="{h:T '最近', 'Latest'}" FontWeight="SemiBold"/>
+                                    <Border Margin="10,0" BorderBrush="{StaticResource Edge}" Background="{StaticResource Canvas}" BorderThickness="1" CornerRadius="8">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Button x:Name="Decrease" Style="{StaticResource Flat}" Content="−" FontSize="18" Width="36" Padding="0" Click="ChangeCount" AutomationProperties.Name="{h:T '减少回放场数', 'Fewer replays'}"/>
+                                            <TextBox x:Name="Count" Text="1" Width="44" MinHeight="32" MaxLength="2" BorderBrush="Transparent" FontSize="16" FontWeight="SemiBold" TextAlignment="Center" Padding="2,3"
+                                                     TextChanged="CountChanged" AutomationProperties.Name="{h:T '最近回放场数', 'Number of recent replays'}"/>
+                                            <Button x:Name="Increase" Style="{StaticResource Flat}" Content="+" FontSize="18" Width="36" Padding="0" Click="ChangeCount" AutomationProperties.Name="{h:T '增加回放场数', 'More replays'}"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <TextBlock VerticalAlignment="Center" Text="{h:T '场', 'streams'}"/>
+                                </StackPanel>
+                                <DockPanel x:Name="PickedReplays" Visibility="Collapsed" Margin="0,6,0,0" MinHeight="34">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '改用最近场次', 'Use latest'}" Click="UseRecent"/>
+                                    <TextBlock x:Name="PickedCount" FontSize="16" VerticalAlignment="Center" FontWeight="SemiBold"/>
+                                </DockPanel>
+                                <TextBlock Style="{StaticResource Label}" Margin="0,6,0,0" x:Name="CountHint"
+                                           Text="{h:T '按开播时间从早到晚处理，每场单独导出。', 'Each replay is exported separately, oldest first.'}"/>
+                            </StackPanel>
+                        </Border>
+                        <Border Grid.Row="2" Style="{StaticResource Card}" Padding="9,8,9,6">
+                            <Grid>
+                                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                                <DockPanel Margin="7,0,0,3">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" FontSize="13" Content="{h:T '全部片段', 'All clips'}" Click="AllClipsClick"/>
+                                    <TextBlock Style="{StaticResource Heading}" Text="{h:T '最近下载', 'Recent downloads'}"/>
+                                </DockPanel>
+                                <ListBox x:Name="Recent" Grid.Row="1" AutomationProperties.Name="{h:T '最近下载的回放', 'Recent replay downloads'}">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}"><Setter Property="Padding" Value="0"/></Style>
+                                    </ListBox.ItemContainerStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <h:ClipButton Style="{StaticResource RecentButton}" ContentTemplate="{StaticResource FolderLine}" Content="{Binding}"
+                                                    AutomationProperties.Name="{Binding Label}" ToolTip="{h:T '在片段合并中打开', 'Open in Merge clips'}" Click="RecentClick"/>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                                <TextBlock x:Name="RecentEmpty" Grid.Row="1" Style="{StaticResource Label}" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                           Text="{h:T '正在读取片段…', 'Reading local clips…'}"/>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                    <Border x:Name="LocalPage" Visibility="Collapsed" Style="{StaticResource Card}" AllowDrop="True" Drop="SourceDropped">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Content="{h:T '选择录像', 'Choose file'}" Tag="{StaticResource Folder}" Click="ChooseLocal"/>
+                                <TextBlock Style="{StaticResource Heading}" Text="{h:T '原始录像', 'Source recording'}"/>
+                            </DockPanel>
+                            <Border Grid.Row="1" Margin="0,8,0,12" Background="{StaticResource Canvas}" CornerRadius="10">
+                                <Grid>
+                                    <StackPanel x:Name="LocalEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12">
+                                        <Path Style="{StaticResource Glyph}" Data="{StaticResource Film}" Stroke="{StaticResource Muted}" Width="30" Height="30"/>
+                                        <TextBlock Text="{h:T '拖入录像，或点击选择文件', 'Drop a recording or choose a file'}" FontSize="16" FontWeight="SemiBold" Margin="0,12,0,5" HorizontalAlignment="Center"/>
+                                        <TextBlock Text="MP4 · MKV · FLV · MOV · TS · M4V" Style="{StaticResource Label}" HorizontalAlignment="Center"/>
+                                        <Button Content="{h:T '选择文件', 'Choose file'}" Margin="0,12,0,0" HorizontalAlignment="Center" Click="ChooseLocal"/>
+                                    </StackPanel>
+                                    <Image x:Name="LocalImage" Margin="0,0,0,36" Stretch="Uniform" IsVisibleChanged="PreviewVisible"/>
+                                    <TextBlock x:Name="LocalName" VerticalAlignment="Bottom" Margin="10" TextTrimming="CharacterEllipsis"/>
+                                </Grid>
+                            </Border>
+                            <StackPanel Grid.Row="2">
+                                <TextBlock Text="{h:T '匹配方式', 'Match Camp data'}" Style="{StaticResource Heading}" Margin="0,0,0,8"/>
+                                <UniformGrid Columns="2">
+                                    <RadioButton x:Name="Auto" Style="{StaticResource Choice}" Content="{h:T '自动匹配', 'Automatic'}" IsChecked="True" Margin="0,0,5,0"/>
+                                    <RadioButton x:Name="Manual" Style="{StaticResource Choice}" Content="{h:T '手动校准', 'Calibrate'}" Margin="5,0,0,0"/>
+                                </UniformGrid>
+                                <TextBlock Margin="0,8,0,0" Style="{StaticResource Label}" Text="{h:T '中途开录或时间不准时，选择手动校准。开始后可选对局，填写首次淘汰的时间和序号。', 'For partial recordings, choose a match and enter the time and number of the first recorded elimination after starting.'}"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <Border Grid.Column="2" Style="{StaticResource Card}">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                                <StackPanel Margin="0,0,2,0">
+                                    <DockPanel Margin="0,-3,-6,8">
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Content="{h:T '筛选设置', 'Filters'}" Click="SettingsClick"/>
+                                        <TextBlock Text="{h:T '剪辑模式', 'Clip mode'}" Style="{StaticResource Heading}"/>
+                                    </DockPanel>
+                                    <RadioButton x:Name="Human" Style="{StaticResource Choice}" Tag="{StaticResource Person}" Content="{h:T '只剪真人', 'Human players only'}" Click="ModeChanged"/>
+                                    <RadioButton x:Name="All" Style="{StaticResource Choice}" Tag="{StaticResource Users}" Content="{h:T '真人和人机', 'Players and bots'}" Margin="0,7" Click="ModeChanged"/>
+                                    <RadioButton x:Name="Super" Style="{StaticResource Choice}" Tag="{StaticResource Spark}" Content="{h:T '超级精彩击杀', 'Epic shots'}" Click="ModeChanged"/>
+                                    <Border Height="1" Background="{StaticResource Line}" Margin="0,12"/>
+                                    <DockPanel Margin="0,-4,-6,2">
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Content="{h:T '保存位置', 'Save location'}" Click="OutputSettingsClick"/>
+                                        <TextBlock Style="{StaticResource Heading}" Text="{h:T '输出选项', 'Output'}"/>
+                                    </DockPanel>
+                                    <CheckBox x:Name="MergeAfter" IsChecked="True" Content="{h:T '合并成片', 'Merge clips'}" Click="OptionsChanged"/>
+                                    <CheckBox x:Name="UploadAfter" Content="{h:T '自动投稿到 B 站', 'Upload to Bilibili'}" Click="OptionsChanged"/>
+                                    <CheckBox x:Name="Shutdown" IsEnabled="False" Content="{h:T '投稿成功 3 分钟后关机', 'Shut down 3 min after upload'}"/>
+                                </StackPanel>
+                            </ScrollViewer>
+                            <StackPanel Grid.Row="1" Margin="0,8,0,0">
+                                <TextBlock x:Name="EditHint" Style="{StaticResource Label}" Margin="0,0,0,8"/>
+                                <Button x:Name="StartEdit" Style="{StaticResource Primary}" Padding="7,0" Tag="{StaticResource Play}" Content="{h:T '下载并合并', 'Download and merge'}" Click="StartEditClick"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </Grid>
+
+                <Grid x:Name="MergePage" Grid.Row="1" Visibility="Collapsed" AllowDrop="True" Drop="FolderDropped">
+                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition Width="270"/></Grid.ColumnDefinitions>
+                    <Border Style="{StaticResource Card}" Padding="9,8,9,6">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <DockPanel Margin="7,0,0,4">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Tag="{StaticResource Refresh}" AutomationProperties.Name="{h:T '刷新目录', 'Refresh folders'}" ToolTip="{h:T '刷新目录', 'Refresh folders'}" Click="RefreshClick"/>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Tag="{StaticResource Add}" Content="{h:T '选择目录', 'Add folder'}" Click="ChooseFolder"/>
+                                <TextBlock Text="{h:T '片段目录', 'Clip folders'}" Style="{StaticResource Heading}"/>
+                            </DockPanel>
+                            <ListBox Grid.Row="1" x:Name="FolderList" AutomationProperties.Name="{h:T '片段目录列表', 'Clip folders'}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <DockPanel>
+                                            <h:ClipCheckBox DockPanel.Dock="Left" Width="28" Style="{StaticResource {x:Type CheckBox}}" IsChecked="{Binding Selected, Mode=TwoWay}" AutomationProperties.Name="{Binding Label}" ToolTip="{h:T '勾选此目录用于合并', 'Select for merging'}" Click="FolderChanged"/>
+                                            <h:ClipButton Style="{StaticResource RecentButton}" Content="{Binding}" ContentTemplate="{StaticResource FolderLine}" AutomationProperties.Name="{Binding Label}" ToolTip="{h:T '查看片段和击杀标签', 'Browse clips and highlight tags'}" Click="BrowseClips"/>
+                                        </DockPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock Grid.Row="1" x:Name="FoldersEmpty" Style="{StaticResource Label}" Text="{h:T '拖入或选择包含 clip_*.mp4 的目录。', 'Choose or drop a folder containing clip_*.mp4.'}" VerticalAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed"/>
+                            <DockPanel Grid.Row="2" Margin="0,5,0,0">
+                                <Button DockPanel.Dock="Right" x:Name="Cleanup" Style="{StaticResource Flat}" FontSize="13" Tag="{StaticResource Trash}" Content="{h:T '清理合并产物', 'Clean output'}" Click="CleanupClick"/>
+                                <Button Style="{StaticResource Link}" Content="{h:T '取消选择', 'Clear selection'}" HorizontalAlignment="Left" Click="ClearFolders"/>
+                            </DockPanel>
+                        </Grid>
+                    </Border>
+                    <Border Grid.Column="2" Style="{StaticResource Card}">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition MaxHeight="132"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Style="{StaticResource Heading}" Text="{h:T '合并预览', 'Selection'}" Margin="0,0,0,8"/>
+                                <Border Grid.Row="1" Background="{StaticResource Canvas}" CornerRadius="7" ClipToBounds="True">
+                                    <Grid>
+                                        <Path Style="{StaticResource Glyph}" Data="{StaticResource Film}" Stroke="{StaticResource Muted}" Height="32" Width="32"/>
+                                        <Image x:Name="MergeImage" Stretch="Uniform" IsVisibleChanged="PreviewVisible"/>
+                                    </Grid>
+                                </Border>
+                                <StackPanel Grid.Row="2">
+                                    <DockPanel Margin="0,4,0,10">
+                                        <Button DockPanel.Dock="Right" x:Name="OpenSelected" Style="{StaticResource Link}" Tag="{StaticResource Folder}" ToolTip="{h:T '打开首个目录', 'Open first folder'}" AutomationProperties.Name="{h:T '打开首个目录', 'Open first folder'}" Click="OpenSelectedClick"/>
+                                        <TextBlock x:Name="MergeInfo" FontSize="13" Foreground="{StaticResource Sub}" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                                    </DockPanel>
+                                    <TextBlock Text="{h:T '合并方式', 'Merge method'}" Style="{StaticResource Heading}" Margin="0,0,0,8"/>
+                                    <RadioButton x:Name="SyncMethod" Style="{StaticResource Choice}" Tag="{StaticResource Join}" Content="{h:T '同步拼接', 'Sync merge'}" IsChecked="True" Click="MethodChanged"/>
+                                    <RadioButton x:Name="FullMethod" Style="{StaticResource Choice}" Margin="0,7,0,0" Tag="{StaticResource Film}" Content="{h:T '完整重编码', 'Full re-encode'}" Click="MethodChanged"/>
+                                    <TextBlock x:Name="MergeHint" Style="{StaticResource Label}" Margin="0,8,0,0"/>
+                                </StackPanel>
+                            </Grid>
+                            <StackPanel Grid.Row="1" Margin="0,8,0,0">
+                                <TextBlock Style="{StaticResource Label}" Text="{h:T '每个目录生成一份 MP4，保留已有成片。', 'One MP4 per folder. Existing videos are kept.'}" Margin="0,0,0,8"/>
+                                <Button x:Name="StartMerge" Style="{StaticResource Primary}" Tag="{StaticResource Join}" Content="{h:T '开始合并', 'Merge clips'}" Click="StartMergeClick"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                </Grid>
+                <Border Grid.Row="1" x:Name="UploadPage" Style="{StaticResource Card}" Visibility="Collapsed" AllowDrop="True" Drop="UploadDropped">
+                    <Grid>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                        <DockPanel Margin="0,0,0,10">
+                            <Button DockPanel.Dock="Right" Tag="{StaticResource Folder}" Content="{h:T '选择 MP4', 'Choose MP4'}" Click="ChooseUpload"/>
+                            <TextBlock Text="{h:T '投稿文件', 'Video file'}" Style="{StaticResource Heading}"/>
+                        </DockPanel>
+                        <Border Grid.Row="1" Background="{StaticResource Canvas}" CornerRadius="10">
+                            <Grid>
+                                <Image x:Name="UploadImage" Stretch="Uniform" IsVisibleChanged="PreviewVisible"/>
+                                <StackPanel x:Name="UploadEmpty" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                    <Path Style="{StaticResource Glyph}" Data="{StaticResource Upload}" Stroke="{StaticResource Muted}" Width="32" Height="32" Margin="0,0,0,12"/>
+                                    <TextBlock Text="{h:T '拖入一份回放成片，或从电脑中选择', 'Drop a merged replay or choose a video'}" FontSize="16" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                        <StackPanel Grid.Row="2" Margin="0,10,0,0">
+                            <TextBlock x:Name="UploadName" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                            <DockPanel Margin="0,8,0,0">
+                                <Button x:Name="StartUpload" DockPanel.Dock="Right" IsEnabled="False" Style="{StaticResource Primary}" Tag="{StaticResource Upload}" Content="{h:T '预览投稿', 'Review upload'}" Padding="18,0" Click="UploadClick"/>
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Content="{h:T '投稿设置', 'Settings'}" Margin="0,0,12,0" Click="OutputSettingsClick"/>
+                                <TextBlock Style="{StaticResource Label}" Text="{h:T '本地录像续传请在「本地录像」中选择原片，以便核对投稿回执。', 'For local edits, resume from Recordings to check submission receipts.'}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                            </DockPanel>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+                <Grid Grid.Row="1" x:Name="SettingsPage" Visibility="Collapsed">
+                    <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                        <StackPanel>
+                            <Border Style="{StaticResource Card}" Padding="16,9">
+                                <DockPanel>
+                                    <UniformGrid DockPanel.Dock="Right" Columns="2" Width="252">
+                                        <RadioButton x:Name="UseChinese" Style="{StaticResource Choice}" Content="简体中文" Margin="0,0,4,0"/>
+                                        <RadioButton x:Name="UseEnglish" Style="{StaticResource Choice}" Content="English" Margin="4,0,0,0"/>
+                                    </UniformGrid>
+                                    <TextBlock Style="{StaticResource Heading}" Text="{h:T '界面语言', 'Interface language'}"/>
+                                </DockPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}" Padding="16,9,12,13" Margin="0,10">
+                                <StackPanel>
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Link}" Tag="{StaticResource Folder}" Content="{h:T '选择共用目录', 'Use one folder for both'}" Click="SharedFolderClick"/>
+                                        <TextBlock Style="{StaticResource Heading}" Text="{h:T '输出文件', 'Output folders'}"/>
+                                    </DockPanel>
+                                    <DockPanel Margin="0,6,0,8">
+                                        <TextBlock DockPanel.Dock="Left" Text="{h:T '回放剪辑', 'Live replays'}" VerticalAlignment="Center" Width="100"/>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '默认', 'Reset'}" Click="ResetPath" CommandParameter="{Binding ElementName=ReplayRoot}"/>
+                                        <Button DockPanel.Dock="Right" Content="{h:T '浏览', 'Browse'}" Click="ChooseRoot" Margin="8,0,4,0" CommandParameter="{Binding ElementName=ReplayRoot}"/>
+                                        <Grid>
+                                            <TextBox x:Name="ReplayRoot" AutomationProperties.Name="{h:T '回放片段保存目录', 'Replay output folder'}"/>
+                                            <TextBlock x:Name="ReplayPlaceholder" Style="{StaticResource Placeholder}" DataContext="{Binding ElementName=ReplayRoot}"/>
+                                        </Grid>
+                                    </DockPanel>
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Left" Text="{h:T '本地录像', 'Recordings'}" VerticalAlignment="Center" Width="100"/>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '默认', 'Reset'}" Click="ResetPath" CommandParameter="{Binding ElementName=LocalRoot}"/>
+                                        <Button DockPanel.Dock="Right" Content="{h:T '浏览', 'Browse'}" Click="ChooseRoot" Margin="8,0,4,0" CommandParameter="{Binding ElementName=LocalRoot}"/>
+                                        <Grid>
+                                            <TextBox x:Name="LocalRoot" AutomationProperties.Name="{h:T '本地录像保存目录', 'Recording output folder'}"/>
+                                            <TextBlock Style="{StaticResource Placeholder}" DataContext="{Binding ElementName=LocalRoot}" Text="{h:T '默认 · 在原始录像旁新建目录', 'Default · Next to the source recording'}"/>
+                                        </Grid>
+                                    </DockPanel>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}" Padding="16,12,12,12">
+                                <StackPanel>
+                                    <TextBlock Style="{StaticResource Heading}" Text="{h:T 'B 站投稿', 'Bilibili uploads'}"/>
+                                    <DockPanel Margin="0,10,0,8">
+                                        <TextBlock DockPanel.Dock="Left" Text="{h:T '投稿模板', 'Template'}" Width="100" VerticalAlignment="Center"/>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '默认', 'Reset'}" Click="ResetPath" CommandParameter="{Binding ElementName=TemplatePath}"/>
+                                        <Button DockPanel.Dock="Right" Content="{h:T '浏览', 'Browse'}" Click="ChooseTemplate" Margin="8,0,4,0"/>
+                                        <Grid>
+                                            <TextBox x:Name="TemplatePath" AutomationProperties.Name="{h:T '投稿模板文件', 'Template file'}"/>
+                                            <TextBlock Style="{StaticResource Placeholder}" DataContext="{Binding ElementName=TemplatePath}" Text="{h:T '默认 · bilibili/upload_template.json', 'Default · bilibili/upload_template.json'}"/>
+                                        </Grid>
+                                    </DockPanel>
+                                    <DockPanel>
+                                        <TextBlock DockPanel.Dock="Left" Text="{h:T '投稿标题', 'Video title'}" Width="100" VerticalAlignment="Center"/>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '默认', 'Reset'}" Click="ResetPath" CommandParameter="{Binding ElementName=UploadTitle}"/>
+                                        <Grid Margin="0,0,4,0">
+                                            <TextBox x:Name="UploadTitle" AutomationProperties.Name="{h:T '投稿标题', 'Video title'}" TextChanged="TitleChanged" MaxLength="80"/>
+                                            <TextBlock Style="{StaticResource Placeholder}" DataContext="{Binding ElementName=UploadTitle}" Text="{h:T '默认 · 回放 年月日', 'Default · 回放 YYYY年MM月DD日'}"/>
+                                        </Grid>
+                                    </DockPanel>
+                                    <TextBlock x:Name="TitlePreview" Style="{StaticResource Label}" Margin="100,5,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
+                    <DockPanel Grid.Row="1" Margin="0,10,0,0">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Primary}" Content="{h:T '保存设置', 'Save settings'}" Tag="{StaticResource Check}" Padding="20,0" Click="SavePreferences"/>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Flat}" Content="{h:T '取消', 'Cancel'}" Margin="0,0,10,0" Click="CancelPreferences"/>
+                        <TextBlock Style="{StaticResource Label}" VerticalAlignment="Center" Text="{h:T '新位置只用于后续输出，原文件保留在原处。', 'New folders apply to future exports. Existing files stay in place.'}"/>
+                    </DockPanel>
+                </Grid>
+                <Border Grid.Row="1" x:Name="ClipPage" Style="{StaticResource Card}" Visibility="Collapsed" Padding="12,8,12,10">
+                    <Grid>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                        <DockPanel>
+                            <Button DockPanel.Dock="Left" Tag="{StaticResource Back}" Style="{StaticResource Flat}" Content="{h:T '返回', 'Back'}" Margin="-4,0,6,0" Click="BackToFolders"/>
+                            <Button DockPanel.Dock="Right" Tag="{StaticResource Folder}" Style="{StaticResource Flat}" Content="{h:T '打开目录', 'Folder'}" Click="OpenClipFolder"/>
+                            <Button DockPanel.Dock="Right" x:Name="PlayMovie" Tag="{StaticResource Play}" Style="{StaticResource Flat}" Content="{h:T '播放成片', 'Play movie'}" Click="PlayMovieClick"/>
+                            <Button DockPanel.Dock="Right" x:Name="Backfill" Tag="{StaticResource Refresh}" Style="{StaticResource Link}" Content="{h:T '从营地补全', 'Fetch match data'}" Click="BackfillClick"/>
+                            <TextBlock x:Name="ClipHeading" Style="{StaticResource Heading}" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                        <DockPanel Grid.Row="1" Margin="6,4,2,6">
+                            <Button x:Name="ShowIntro" DockPanel.Dock="Right" Tag="{StaticResource Log}" Style="{StaticResource Link}" Content="{h:T '查看简介', 'Description'}" Click="ShowIntroClick"/>
+                            <CheckBox DockPanel.Dock="Right" x:Name="HighlightsOnly" Margin="4,0,12,0" Content="{h:T '仅看精彩', 'Highlights only'}" Click="FilterClips"/>
+                            <TextBlock x:Name="ClipSummary" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource Sub}" TextTrimming="CharacterEllipsis"/>
+                        </DockPanel>
+                        <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="{StaticResource Line}" Padding="0,4,0,0">
+                            <ListBox x:Name="Clips" AutomationProperties.Name="{h:T '片段列表', 'Clips'}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <h:ClipButton Style="{StaticResource RecentButton}" AutomationProperties.Name="{Binding Label}" ToolTip="{Binding Tip}" Click="PlayClip">
+                                            <DockPanel>
+                                                <TextBlock DockPanel.Dock="Left" Width="32" VerticalAlignment="Center" Foreground="{StaticResource Muted}" Text="{Binding Index}" FontSize="13"/>
+                                                <Border DockPanel.Dock="Left" Background="{StaticResource Canvas}" Width="92" Height="52" CornerRadius="6" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                    <Grid>
+                                                        <Image Tag="{Binding Path}" Stretch="UniformToFill" Loaded="LoadPreview" IsVisibleChanged="PreviewVisible" DataContextChanged="PreviewContext">
+                                                            <Image.Clip><RectangleGeometry Rect="0,0,92,52" RadiusX="6" RadiusY="6"/></Image.Clip>
+                                                        </Image>
+                                                        <Border CornerRadius="4" Background="#DD101219" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="3" Padding="4,1">
+                                                            <TextBlock FontSize="11" Foreground="{StaticResource Ink}" Text="{Binding Duration}"/>
+                                                        </Border>
+                                                        <Path Style="{StaticResource Glyph}" Data="{StaticResource Play}" Fill="White" Stroke="#AA101219" Height="18" Width="15"/>
+                                                    </Grid>
+                                                </Border>
+                                                <StackPanel VerticalAlignment="Center" Margin="0,3">
+                                                    <DockPanel>
+                                                        <Border DockPanel.Dock="Left" Background="{StaticResource Shade}" CornerRadius="4" Padding="7,2" Margin="0,0,9,0">
+                                                            <TextBlock Text="{Binding Kind}" FontSize="13" FontWeight="SemiBold">
+                                                                <TextBlock.Style>
+                                                                    <Style TargetType="TextBlock">
+                                                                        <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding Target}" Value="human"><Setter Property="Foreground" Value="{StaticResource Success}"/></DataTrigger>
+                                                                            <DataTrigger Binding="{Binding Target}" Value="bot"><Setter Property="Foreground" Value="{StaticResource Focus}"/></DataTrigger>
+                                                                            <DataTrigger Binding="{Binding Target}" Value="mixed"><Setter Property="Foreground" Value="{StaticResource Ink}"/></DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBlock.Style>
+                                                            </TextBlock>
+                                                        </Border>
+                                                        <TextBlock DockPanel.Dock="Right" Text="{Binding Time}" Foreground="{StaticResource Sub}" FontSize="13" VerticalAlignment="Center"/>
+                                                        <TextBlock Text="{Binding Clock}" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                    </DockPanel>
+                                                    <ItemsControl ItemsSource="{Binding Moments}">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <DockPanel Margin="0,4,0,0">
+                                                                    <TextBlock DockPanel.Dock="Left" Text="{Binding At}" FontSize="12" Margin="0,2,6,0" Foreground="{StaticResource Accent}" Width="54"/>
+                                                                    <ItemsControl ItemsSource="{Binding Tags}">
+                                                                        <ItemsControl.ItemsPanel>
+                                                                            <ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate>
+                                                                        </ItemsControl.ItemsPanel>
+                                                                        <ItemsControl.ItemTemplate>
+                                                                            <DataTemplate>
+                                                                                <Border Background="{StaticResource Active}" CornerRadius="4" Margin="0,0,5,2" Padding="6,2">
+                                                                                    <TextBlock Text="{Binding}" Foreground="{StaticResource Accent}" FontSize="12" TextWrapping="Wrap" MaxWidth="350"/>
+                                                                                </Border>
+                                                                            </DataTemplate>
+                                                                        </ItemsControl.ItemTemplate>
+                                                                    </ItemsControl>
+                                                                </DockPanel>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+                                                </StackPanel>
+                                            </DockPanel>
+                                        </h:ClipButton>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Border>
+                        <TextBlock Grid.Row="2" x:Name="ClipEmpty" Text="{h:T '此目录仅保留了成片。', 'Only the merged movie remains.'}" Style="{StaticResource Label}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Grid>
+                </Border>
+                <Grid Grid.Row="1" x:Name="AccountsPage" Visibility="Collapsed" VerticalAlignment="Top">
+                    <Grid.RowDefinitions><RowDefinition/><RowDefinition Height="12"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <Border Style="{StaticResource Card}" Padding="16,14,16,10">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition MinHeight="58"/></Grid.RowDefinitions>
+                            <DockPanel Margin="0,0,0,10">
+                                <Button DockPanel.Dock="Right" Style="{StaticResource Primary}" Tag="{StaticResource Add}" Content="{h:T '添加账号', 'Add account'}" Click="AddAccount"/>
+                                <Button DockPanel.Dock="Right" Margin="0,0,10,0" Style="{StaticResource Flat}" Tag="{StaticResource Refresh}" AutomationProperties.Name="{h:T '刷新账号', 'Refresh accounts'}" Click="RefreshClick"/>
+                                <StackPanel VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Text="{h:T '和平营地', 'Game for Peace Camp'}" Style="{StaticResource Heading}"/>
+                                        <Border Margin="10,0,0,0" CornerRadius="5" Background="{StaticResource Shade}" Padding="7,1">
+                                            <TextBlock x:Name="SelectionSummary" FontSize="12" Foreground="{StaticResource Sub}" VerticalAlignment="Center"/>
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock Style="{StaticResource Label}" Margin="0,3,8,0" Text="{h:T '勾选用于匹配战绩的账号，可多选。切换后自动保存。', 'Select one or more accounts to match battles. Changes save automatically.'}"/>
+                                </StackPanel>
+                            </DockPanel>
+                            <ListBox Grid.Row="1" x:Name="AccountList" AutomationProperties.Name="{h:T '营地账号列表', 'Camp accounts'}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="1,2">
+                                            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <CheckBox IsChecked="{Binding Selected, Mode=TwoWay}" IsEnabled="{Binding Valid}" Click="AccountChanged" AutomationProperties.Name="{Binding Name}">
+                                                <DockPanel>
+                                                    <Border Width="34" Height="34" CornerRadius="17" Margin="3,0,10,0" Background="{StaticResource Hover}">
+                                                        <TextBlock Text="{Binding Initial}" Foreground="{StaticResource Focus}" FontWeight="SemiBold" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    </Border>
+                                                    <StackPanel VerticalAlignment="Center" Margin="0,0,8,0">
+                                                        <DockPanel>
+                                                            <Border DockPanel.Dock="Right" CornerRadius="5" Margin="6,0,6,0" Padding="7,2" Background="{StaticResource Shade}">
+                                                                <TextBlock Text="{Binding Provider}" Foreground="{StaticResource Sub}" FontSize="12"/>
+                                                            </Border>
+                                                            <TextBlock Text="{Binding Title}" ToolTip="{Binding Title}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                        </DockPanel>
+                                                        <TextBlock Text="{Binding Detail}" ToolTip="{Binding Detail}" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </CheckBox>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Button Style="{StaticResource Flat}" IsEnabled="{Binding Valid}" Content="{h:T '校验角色', 'Verify'}" Click="CheckAccount"/>
+                                                <Button Style="{StaticResource Flat}" Content="{h:T '重新扫码', 'Sign in'}" Click="Relogin"/>
+                                                <Button Style="{StaticResource Link}" IsEnabled="{Binding Valid}" Content="{h:T '只用这个', 'Use only'}" Click="SelectOnly"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                            <TextBlock Grid.Row="1" x:Name="AccountsEmpty" Visibility="Collapsed" Style="{StaticResource Label}" Text="{h:T '点击「添加账号」，用微信或 QQ 扫码登录。', 'Use Add account to sign in with WeChat or QQ.'}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+                    <Border Grid.Row="2" Style="{StaticResource Card}">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Tag="{StaticResource Qr}" Content="{h:T '扫码登录', 'Scan to sign in'}" VerticalAlignment="Center" Click="BiliClick"/>
+                            <StackPanel>
+                                <TextBlock Text="{h:T '哔哩哔哩', 'Bilibili'}" Style="{StaticResource Heading}"/>
+                                <TextBlock x:Name="BiliDetail" Style="{StaticResource Label}" Margin="0,3,12,0"/>
+                            </StackPanel>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </Grid>
+            <Border Grid.Row="2" Grid.Column="1" BorderThickness="0,1,0,0" BorderBrush="{StaticResource Line}" Padding="16,0" Background="{StaticResource Rail}">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="16,0,0,0">
+                        <Button x:Name="OutputButton" Style="{StaticResource Link}" Tag="{StaticResource Folder}" Content="{h:T '打开输出目录', 'Output folder'}" Click="OpenOutput" Visibility="Collapsed"/>
+                        <Button x:Name="CancelTask" Content="{h:T '停止任务', 'Stop task'}" VerticalAlignment="Center" Click="StopClick" Visibility="Collapsed" Margin="10,0,0,0"/>
+                        <Button Style="{StaticResource Flat}" Tag="{StaticResource Log}" Content="{h:T '任务日志', 'Task log'}" FontSize="13" Click="LogClick" Margin="8,0,0,0"/>
+                    </StackPanel>
+                    <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="{StaticResource Success}" Margin="0,0,8,0"/>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock x:Name="Status" Text="{h:T '正在启动…', 'Starting…'}" FontSize="13" Foreground="{StaticResource Sub}" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
+                        <ProgressBar x:Name="Progress" Height="3" Margin="0,5,0,0" BorderThickness="0" Foreground="{StaticResource Action}" Background="{StaticResource Edge}" Visibility="Collapsed"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

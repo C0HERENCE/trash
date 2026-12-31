@@ -98,6 +98,19 @@ class ReplayModeTests(unittest.TestCase):
         self.assertIn("mixed.mp4", report)
         self.assertEqual(text, Path(human["timeline_path"]).read_text(encoding="utf-8-sig"))
 
+    def test_custom_replay_root_archives_each_rendered_match_once(self):
+        root = self.root / "自选目录"
+        run = main.run_highlight_pipeline(False, [self.key], "human", output_root=root)
+        folder = Path(run["replay_results"][0]["output_dir"])
+        self.assertEqual(folder.parent, root)
+        records = list((folder / "camp_matches").glob("*.json"))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(json.loads(records[0].read_text(encoding="utf-8"))["battle_id"], "b")
+        index = json.loads((folder / "clip_index.json").read_text(encoding="utf-8"))
+        self.assertEqual(index["recording_start"], self.start)
+        self.assertEqual(len(index["clips"]), 2)
+        self.assertEqual({e["battle_id"] for row in index["clips"].values() for e in row["events"]}, {"b"})
+
     def test_web_batch_skips_bots_and_defaults_to_all(self):
         self.assertEqual(self.request("/api/replays").json()["replays"][0]["live_key"], self.key)
         data = self.request("/api/run", dict(live_keys=["2", self.key], mode="human")).json()["result"]

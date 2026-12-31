@@ -55,13 +55,15 @@ def _camp_opponents(hero, players, ai_players, dogs):
 
 
 def get_wonderful_times(game_open_id, data_url, areas=None, resources=None, mode=None, play_time=None,
-                        rank=None, *, settings=None, team=False, precise=False):
-    data = _load_replay_json(data_url)
-    open_id = game_open_id
+                        rank=None, *, settings=None, team=False, precise=False, archive=None):
+    data = _load_replay_json(data_url) if archive is None else archive["replay"]
     players = data.get("players") or data.get("basePlayerInfos") or []
     ai_players = data.get("aiPlayers") or []
-    hero = next((p for p in players if p.get("openid") == open_id), None)
-    if not open_id or not hero:
+    if archive and archive.get("hero_uid"):
+        hero = next((p for p in players if _camp_uid(p.get("uid")) == archive["hero_uid"]), None)
+    else:
+        hero = game_open_id and next((p for p in players if p.get("openid") == game_open_id), None)
+    if not hero:
         return {}
 
     start_ts = int(data.get("base", {}).get("startTime", 0))
@@ -70,6 +72,8 @@ def get_wonderful_times(game_open_id, data_url, areas=None, resources=None, mode
     hero_uid = _camp_uid(hero.get("uid"))
     if not hero_uid or any(_camp_uid(p.get("uid")) == hero_uid for p in ai_players):
         return {}
+    if archive is not None:
+        archive["hero_uid"] = hero_uid
     targets = _camp_opponents(hero, players, ai_players, data.get("tickWarDog") or [])
 
     def event_target(item):
@@ -83,7 +87,7 @@ def get_wonderful_times(game_open_id, data_url, areas=None, resources=None, mode
     resources = resources or {}
     hits = []
     for key, kind in (("beats", "击倒"), ("kills", "淘汰")):
-        for item in data.get(key) or []:
+        for index, item in enumerate(data.get(key) or []):
             target = event_target(item)
             if target is None:
                 continue
@@ -104,6 +108,8 @@ def get_wonderful_times(game_open_id, data_url, areas=None, resources=None, mode
             event = dict(type=kind, offset=offset, event_ts=start + timedelta(seconds=offset) if start_ts else None,
                          weapon=(resources.get(str(item.get("resid"))) or {}).get("name"),
                          target=target[0], target_is_ai=target[1], locate=locate)
+            if archive is not None:
+                event["event_id"] = f"{key}/{index}"
             hits.append((event, item))
 
     if settings is not None:

@@ -6,7 +6,7 @@ from pathlib import Path
 LANGUAGE_PATH = Path(__file__).with_name("epic_shots_language.txt")
 # 合并脚本在独立进程中运行，由主菜单传入本次任务的语言。
 _active = os.environ.get("G4P_MENU_LANGUAGE")
-_MODES_ZH = {"human": "只剪真人", "all": "都剪辑（真人和人机）", "super": "epic shots（按规则筛选）"}
+_MODES_ZH = {"human": "只剪真人", "all": "都剪辑（真人和人机）", "super": "超级精彩击杀"}
 
 
 def preferred_language():

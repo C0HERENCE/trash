@@ -4,7 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from bilibili_api import sync, video_uploader
@@ -118,7 +118,7 @@ def _run_concat(output_dir: Path):
     if not script.exists():
         print(tr("[ERROR] concat_clips.py not found.", "[错误] 未找到 concat_clips.py。"))
         return False
-    cmd = [sys.executable, str(script), "--dir", str(output_dir), "--out", "clips_all.mp4", "--strategy", "reencode"]
+    cmd = [sys.executable, str(script), "--dir", str(output_dir), "--out", "clips_all.mp4", "--strategy", "sync"]
     print(tr(f"[INFO] Merging clips in {output_dir} ...", f"[提示] 正在合并 {output_dir} 中的片段…"))
     try:
         subprocess.run(cmd, check=True, env={**os.environ, "G4P_MENU_LANGUAGE": tr("en", "zh")})
@@ -181,10 +181,10 @@ def do_super_settings():
     try:
         from super_dialog import edit_settings
         if edit_settings():
-            print(tr("[OK] epic shots settings saved.", "[成功] 已保存 epic shots 设置。"))
+            print(tr("[OK] epic shots settings saved.", "[成功] 已保存「超级精彩击杀」设置。"))
     except (ImportError, RuntimeError) as exc:
         print(tr(f"[ERROR] Cannot open settings. Use the epic shots panel on the export page. {exc}",
-                 f"[错误] 无法打开设置。可在导出网页的 epic shots 面板中调整。{exc}"))
+                 f"[错误] 无法打开设置。可在导出网页调整「超级精彩击杀」筛选条件。{exc}"))
 
 
 def _load_clip_mode() -> str | None:
@@ -209,7 +209,7 @@ def do_clip_settings(current_mode):
         for number, mode in choices.items():
             active = tr("  (current)", "  （当前）") if mode == current_mode else ""
             print(f"  [{number}] {mode_name(mode)}{active}")
-        print(tr("  [4] Edit epic shots filters", "  [4] 设置 epic shots 筛选条件"))
+        print(tr("  [4] Edit epic shots filters", "  [4] 设置「超级精彩击杀」筛选条件"))
         print(tr("  [0] Back to the main menu without changing the mode", "  [0] 保持当前模式，返回主菜单"))
         choice = _prompt(tr("Choose 1 / 2 / 3 / 4 / 0 > ", "请选择 1 / 2 / 3 / 4 / 0 > "))
         if choice in ("0", ""):
@@ -255,7 +255,7 @@ def _list_clip_dirs():
     clip_root = Path("clips")
     if not clip_root.exists():
         return []
-    return [p for p in clip_root.iterdir() if p.is_dir()]
+    return [p for p in clip_root.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))]
 
 
 def do_merge():
@@ -283,8 +283,10 @@ def do_merge():
         print(tr("[ERROR] No valid folder selected.", "[错误] 未选择有效目录。"))
         return 1
 
-    for idx in indices:
-        _run_concat(dirs[idx - 1])
+    results = [_run_concat(dirs[idx - 1]) for idx in indices]
+    if not all(results):
+        print(tr("[ERROR] Some folders could not be merged.", "[错误] 部分目录合并失败。"))
+        return 1
     print(tr("[INFO] Merge done.", "[提示] 合并完成。"))
     return 0
 
@@ -368,12 +370,9 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
         print(tr("[ERROR] Bilibili login missing/invalid.", "[错误] 请登录 B 站或刷新登录状态。"))
         return 1
 
-    if replay_start_time:
-        title_time = datetime.fromtimestamp(replay_start_time)
-    else:
-        title_time = datetime.now(timezone.utc)
-    title = f"回放 {title_time:%Y年%m月%d日}"
-    desc = ""
+    from output_settings import upload_description, upload_title
+    title = upload_title(template.get("title"), replay_start_time)
+    desc = upload_description(video_path, template)
 
     page = video_uploader.VideoUploaderPage(str(video_path), title)
     meta = video_uploader.VideoMeta(
@@ -450,9 +449,13 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
             print(tr(f"[OK] Upload succeeded via line {line.name}.", f"[成功] 已通过线路 {line.name} 上传。"))
             break
         except Exception as exc:
-            if local_job is not None and local_job.pending.exists():
-                print(tr("[WARN] Submission started but no receipt arrived. Select the same recording later to verify. Do not resubmit.",
-                         "[警告] 已提交稿件，但还未收到回执。稍后重新选择同一录像进行核实，请勿重复投稿。"))
+            if submitted_cid is not None or (local_job is not None and local_job.pending.exists()):
+                if local_job is not None:
+                    print(tr("[WARN] Submission started but no receipt arrived. Select the same recording later to verify. Do not resubmit.",
+                             "[警告] 已提交稿件，但还未收到回执。稍后重新选择同一录像进行核实，请勿重复投稿。"))
+                else:
+                    print(tr("[WARN] Submission started but no receipt arrived. Check Bilibili before resubmitting.",
+                             "[警告] 已提交稿件，但还未收到回执。请先到 B 站核对，避免重复投稿。"))
                 return 1
             if submit_started:
                 print(tr("[WARN] Submission started but no receipt arrived. Check Creator Center before uploading again.",
@@ -707,7 +710,7 @@ def main():
                  "  [8] 最近 N 场回放（同 7，成功后 3 分钟关机）"))
         print(tr("  [9] Cleanup merged artifacts", "  [9] 清理合并产物"))
         print(tr("  [10] Local video (auto-edit and upload to Bilibili)", "  [10] 本地录像（自动剪辑并投稿到 B 站）"))
-        print(tr("  [11] Clip mode and epic shots settings", "  [11] 剪辑模式与 epic shots 设置"))
+        print(tr("  [11] Clip mode and epic shots settings", "  [11] 剪辑模式与「超级精彩击杀」设置"))
         print(tr("  [12] Switch to Simplified Chinese", "  [12] 切换到英文（English）"))
         print(tr("  [0] Exit", "  [0] 退出"))
         choice = _prompt(tr("Your choice", "请输入选项"), "0")

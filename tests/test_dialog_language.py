@@ -49,6 +49,7 @@ class DialogLanguageTests(unittest.TestCase):
             self.assertEqual(ui_language.preferred_language(), "en")
 
             def switch(window):
+                self.assertEqual(window.title(), "epic shots settings")
                 modes, classic, team = widgets(window, ttk.Notebook)
                 modes.select(1)
                 team.select(1)
@@ -56,6 +57,7 @@ class DialogLanguageTests(unittest.TestCase):
                 before.set("17")
                 find(classic, ttk.Checkbutton, "Kill streak").invoke()
                 find(window, ttk.Radiobutton, "简体中文").invoke()
+                self.assertEqual(window.title(), "超级精彩击杀设置")
                 self.assertEqual(modes.index("current"), 1)
                 self.assertEqual(team.tab("current", "text"), "反击与伤害")
                 self.assertEqual(before.get(), "17")
@@ -83,7 +85,7 @@ class DialogLanguageTests(unittest.TestCase):
             self.assertEqual(ui_language.preferred_language(), "zh")
 
             def reopen(window):
-                self.assertEqual(window.title(), "epic shots 设置")
+                self.assertEqual(window.title(), "超级精彩击杀设置")
                 self.assertEqual(next(widgets(window, ttk.Spinbox)).get(), "12")
                 find(window, ttk.Button, "保存全部设置").invoke()
 

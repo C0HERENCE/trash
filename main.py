@@ -45,6 +45,9 @@ def _ensure_cookie() -> str:
     try:
         return ensure_cookie()
     except BiliAuthError as exc:
+        if os.environ.get("G4P_DESKTOP_PIPE") == "1":
+            raise HighlightPipelineError(tr("Sign in to Bilibili in Accounts and try again.",
+                                            "请先到「账号管理」扫码登录 B 站，再重试。")) from exc
         if not COOKIE_FILE.exists():
             COOKIE_FILE.write_text("PUT_YOUR_BILIBILI_COOKIE_HERE", encoding="utf-8")
         raise HighlightPipelineError(str(exc))
@@ -181,7 +184,7 @@ _SKIP_REASONS_ZH = {
     "Camp returned no matches for this replay period.": "营地没有返回该时段的战绩。",
     "No Camp match replays could be processed.": "没有可处理的营地对局回放。",
     "No knockdowns or eliminations of human players in this replay.": "回放中没有击倒或淘汰真人对手的记录。",
-    "No events matched the epic shots settings in this replay.": "回放中没有符合 epic shots 筛选条件的事件。",
+    "No events matched the epic shots settings in this replay.": "回放中没有符合「超级精彩击杀」筛选条件的事件。",
     "No knockdowns or eliminations in this replay.": "回放中没有击倒或淘汰记录。",
 }
 
@@ -210,7 +213,13 @@ def _extract_wonderful_info(g4p_client, battle: dict, role_id: str, *, settings=
             # 团竞详情可能没有摘要，但原始回放仍包含个人事件。
             base = rep_data.get("baseInfo") or {}
             team = bool(battle.get("_team") or "团竞" in (battle.get("modeDesc") or ""))
-            return get_wonderful_times(
+            from auto_cut import _load_replay_json
+            from clip_catalog import pack_match
+            archive = dict(battle_id=str(battle_id), team=team, baseInfo=base,
+                           battle={k: battle[k] for k in ("battleId", "modeDesc", "mapDesc", "teamRank",
+                                   "startime", "playTime", "survivalTime", "killingCount", "damageAmount") if k in battle},
+                           configs=rep_data.get("configs") or {}, replay=_load_replay_json(rep_data["dataUrl"]))
+            info = get_wonderful_times(
                 g4p_client.account_manager.game_open_id,
                 rep_data['dataUrl'],
                 areas=rep_data.get("areas"),
@@ -218,8 +227,13 @@ def _extract_wonderful_info(g4p_client, battle: dict, role_id: str, *, settings=
                 mode=battle.get("mapDesc") if team else base.get("modeName") or battle.get("mapDesc"),
                 play_time=base.get("playTime") or battle.get("playTime"),
                 rank=f"{base.get('teamRank', '-')}/{base['teamCount']}" if base.get("teamCount") else battle.get("teamRank", "-"),
-                settings=settings, team=team, precise=precise,
+                settings=settings, team=team, precise=precise, archive=archive,
             )
+            if info:
+                info.update(battle_id=str(battle_id), _camp=pack_match(archive))
+                for event in info["events"]:
+                    event["battle_id"] = str(battle_id)
+            return info
         if attempt < REPLAY_STATUS_RETRIES:
             time.sleep(1)
     raise RuntimeError(tr(f"Timed out waiting for match replay {battle_id}.",
@@ -304,7 +318,8 @@ def _clip_is_complete(path: Path, expected_duration: float) -> bool:
         result = subprocess.run(
             [str(ffprobe), "-v", "error", "-show_entries", "format=duration",
              "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return result.returncode == 0 and abs(float(result.stdout.strip()) - expected_duration) <= 2.0
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -366,7 +381,8 @@ def _stream_windows(streams, start, end):
 
 
 def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, mode="all", *,
-                           super_settings=None) -> dict:
+                           super_settings=None, account_paths=None, recent_count=None, progress=None,
+                           output_root=None) -> dict:
     if not isinstance(mode, str) or mode not in CLIP_MODES:
         raise HighlightPipelineError(tr("Invalid clip mode.", "剪辑模式无效。"))
     settings = None
@@ -375,7 +391,7 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
             settings = load_settings() if super_settings is None else validate_settings(super_settings)
         except (ValueError, OSError) as exc:
             raise HighlightPipelineError(tr(f"Check your epic shots settings. {exc}",
-                                            f"请检查 epic shots 的筛选设置。{getattr(exc, 'zh', exc)}")) from exc
+                                            f"请检查「超级精彩击杀」的筛选设置。{getattr(exc, 'zh', exc)}")) from exc
     suffix = super_suffix(settings) if settings else REPLAY_SUFFIXES[mode]
     print(f"[INFO] {tr('Replay clip mode:', '回放剪辑模式')} {mode_name(mode)}")
     cookie_str = _ensure_cookie()
@@ -386,7 +402,14 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
     if not replays:
         raise HighlightPipelineError(tr("No Bilibili replays are available.", "没有可用的 B 站直播回放。"))
 
-    target_replays = _select_target_replays(replays, selected_live_keys)
+    if recent_count is not None:
+        if selected_live_keys or type(recent_count) is not int or not 1 <= recent_count <= 20:
+            raise HighlightPipelineError(tr("Choose 1–20 recent replays.", "请选择最近 1 至 20 场回放。"))
+        target_replays = list(reversed(replays[:recent_count]))
+    else:
+        target_replays = _select_target_replays(replays, selected_live_keys)
+        if account_paths is not None and selected_live_keys and len(target_replays) != len(selected_live_keys):
+            raise HighlightPipelineError(tr("Replay list changed. Refresh your selection.", "回放列表已变化，请刷新后重新选择。"))
     windows = [_replay_battle_window(replay) for replay in target_replays]
     for start, end in windows:
         print(tr("[INFO] Camp search from {} to {} (includes {} minutes before the stream)",
@@ -396,16 +419,18 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
 
     matched_battles = []
     queried = False
-    account_paths = list_account_paths()
-    if not account_paths and is_g4p_logged_in(LOGIN_INFO_PATH):
-        account_paths = [LOGIN_INFO_PATH]
+    interactive = account_paths is None
+    if interactive:
+        account_paths = list_account_paths()
+        if not account_paths and is_g4p_logged_in(LOGIN_INFO_PATH):
+            account_paths = [LOGIN_INFO_PATH]
     if not account_paths:
         raise HighlightPipelineError(tr("No G4P account found. Add an account in g4p_accounts/ first.",
                                         "未找到营地账号，请先在 g4p_accounts/ 中添加账号。"))
     for account_path in account_paths:
         try:
             print(tr(f"[INFO] Signing in with G4P account {account_path}...", f"[INFO] 正在登录营地账号 {account_path}…"))
-            g4p_client = g4p_login(account_path=account_path)
+            g4p_client = g4p_login(account_path=account_path, interactive=interactive)
             for role in g4p_client.account_manager.role_list:
                 roleId = role["roleId"]
                 print(tr(f"[INFO] Looking up matches for role {roleId} by replay time...",
@@ -420,9 +445,19 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
                         matched_battles.append((b, role, g4p_client))
                     queried = True
                 except Exception as exc:
+                    if not interactive:
+                        raise HighlightPipelineError(tr(
+                            f"Could not fetch matches for {account_path.stem}. Check the account and try again.",
+                            f"未能完整获取 {account_path.stem} 的战绩，请校验账号后重试。")) from exc
                     print(tr(f"[WARN] Could not get matches for role {roleId}. Check the login status. {exc}",
                              f"[WARN] 无法获取角色 {roleId} 的战绩，请检查登录状态。{exc}"))
         except Exception as exc:
+            if not interactive:
+                if isinstance(exc, HighlightPipelineError):
+                    raise
+                raise HighlightPipelineError(tr(
+                    f"Check the Camp account {account_path.stem} in Accounts.",
+                    f"无法登录营地账号 {account_path.stem}，请在账号管理中校验或重新扫码。")) from exc
             print(tr(f"[WARN] G4P sign-in failed for {account_path}: {exc}", f"[WARN] 营地账号 {account_path} 登录失败。{exc}"))
     if not queried:
         raise HighlightPipelineError(tr("Could not get Camp matches. Check the account login status.",
@@ -449,7 +484,7 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
         if len(streams) > 1:
             print(tr(f"[INFO] Found {len(streams)} streams. Clips will be joined by timestamp.",
                      f"[INFO] 找到 {len(streams)} 段视频流，将按时间戳拼接片段。"))
-        output_dir = CLIP_ROOT / f"{live_key}{suffix}"
+        output_dir = (Path(output_root) if output_root else CLIP_ROOT) / f"{live_key}{suffix}"
 
         start_time = max(int(current_replay["start_time"]), min(s["start_time"] for s in streams))
         end_time = min(window_end, max(s["end_time"] for s in streams))
@@ -505,10 +540,13 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
             (output_dir / "super_settings.json").write_text(
                 json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
         exported = []
+        from clip_catalog import archive_clips, catalog, save_matches
         cursor = 0.0
         failed_current = []
         clip_files_current = []
-        for seg in _progress(merged_clips, show_progress, desc=tr("Exporting clips", "导出片段"), unit=tr("clip", "段")):
+        for index, seg in enumerate(_progress(merged_clips, show_progress, desc=tr("Exporting clips", "导出片段"), unit=tr("clip", "段")), 1):
+            if progress:
+                progress(live_key, index, len(merged_clips))
             s = round(seg["start"], 3)
             d = round(seg["end"] - seg["start"], 3)
             output_path = output_dir / clip_filename(start_time + s, d, seg["events"])
@@ -519,6 +557,8 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
                 else:
                     _export_highlight_clip(streams, replay_start_time=start_time, start_offset=s,
                                            duration=d, output_path=output_path)
+                if output_path.is_file():
+                    save_matches(output_dir, wonderful_infos, seg["events"])
                 exported.append({**seg, "file": output_path.name, "duration": d, "edited_start": cursor})
                 cursor += d
                 clip_files_current.append(str(output_path.resolve()))
@@ -533,6 +573,9 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
             json.dumps([seg["file"] for seg in exported], ensure_ascii=False, indent=2), encoding="utf-8")
         timeline = None
         if exported:
+            index = archive_clips(output_dir, exported, wonderful_infos, start_time, mode,
+                                  upload_start=int(current_replay["start_time"]))
+            catalog(output_dir, write=True, files=[output_dir / name for name in index["clips"]])
             timeline = write_timeline(
                 output_dir, exported, title=f"Bilibili replay {live_key}", start=start_time,
                 duration=end_time - start_time, clock="直播回放时间", mode=mode, replay=True,
@@ -542,6 +585,7 @@ def run_highlight_pipeline(show_progress: bool = True, selected_live_keys=None, 
         all_clip_files.extend(clip_files_current)
         replay_results.append({
             "live_key": live_key,
+            "start_time": int(current_replay["start_time"]),
             "output_dir": str(output_dir.resolve()),
             "timeline_path": str(timeline.resolve()) if timeline else "",
             "success_count": len(exported),
