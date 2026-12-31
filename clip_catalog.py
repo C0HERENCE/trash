@@ -12,6 +12,7 @@ import subprocess
 from clip_labels import AFTER, BEFORE
 from concat_clips import collect_clips, sort_key
 from super_settings import RULES, load_settings, super_suffix
+from processing_limits import run_stage
 from ui_language import tr
 
 INDEX = "clip_index.json"
@@ -148,17 +149,19 @@ def archive_clips(folder, segments, matches, recording_start, mode="all", *, loc
     save_matches(folder, matches, (e for seg in segments if (folder / seg["file"]).is_file() for e in seg["events"]))
     index = previous or {"version": 1, "mode": mode, "clips": {}}
     index["recording_start"] = upload_start or recording_start
-    for seg in segments:
+    def timing(seg):
         path = folder / seg["file"]
-        if not path.is_file():
-            continue
-        start = recording_start + seg["start"]
-        origin, duration = 0, seg["duration"]
         if not local:
             try:
-                origin, duration = _visible_time(path)
+                return _visible_time(path)
             except (OSError, KeyError, ValueError, subprocess.TimeoutExpired):
                 print(tr(f"Estimated timing for {path.name}", f"{path.name} 无法读取画面时长，暂用计划时长。"))
+        return 0, seg["duration"]
+
+    existing = [seg for seg in segments if (folder / seg["file"]).is_file()]
+    for seg, (origin, duration) in zip(existing, run_stage("probe", timing, existing)):
+        path = folder / seg["file"]
+        start = recording_start + seg["start"]
         index["clips"][path.name] = dict(source=start, duration=duration, origin=origin,
                                          signature=_signature(path), events=[
                                              _compact_event(e, start, recording_start) for e in seg["events"]])
@@ -224,7 +227,7 @@ def _historical_ranges(match, events, base, end, mode):
 
 def backfill(folder, account_paths, progress=None):
     """旧版回放要求还原出的起点、长度同时相等。无法验证时保留未知。"""
-    from main import _collect_battles_in_windows, _extract_wonderful_info, g4p_login
+    from main import _collect_battles_in_windows, _extract_wonderful_info, g4p_login, role_client
     folder = Path(folder)
     files, _ = collect_clips(folder)
     if not files:
@@ -240,26 +243,32 @@ def backfill(folder, account_paths, progress=None):
     paths = {}
     for path in needed:
         paths.setdefault(sort_key(path)[:2], []).append(path)
-    matches, seen = [], set()
-    for account in account_paths:
+    def fetch_account(account):
         client = g4p_login(account_path=account, interactive=False)
+        jobs = []
         for role in client.account_manager.role_list:
             client.account_manager.game_open_id = role["openid"]
             battles = _collect_battles_in_windows(client, [(lo - 3600, hi)], role["roleId"], page_count=6)
-            for i, battle in enumerate(battles, 1):
-                if progress:
-                    progress(i, len(battles))
-                key = (role["roleId"], str(battle["battleId"]))
-                if key in seen:
-                    continue
-                seen.add(key)
-                try:
-                    info = _extract_wonderful_info(client, battle, role["roleId"])
-                except Exception:
-                    print(tr("One match was unavailable.", "有一局回放暂不可用。"))
-                    continue
-                if info and info["events"]:
-                    matches.append(info)
+            jobs.extend((client, role, battle) for battle in battles)
+        return jobs
+
+    def fetch_detail(job):
+        client, role, battle = job
+        try:
+            with role_client(client, role) as active:
+                return _extract_wonderful_info(active, battle, role["roleId"])
+        except InterruptedError:
+            raise
+        except Exception:
+            print(tr("One match was unavailable.", "有一局回放暂不可用。"))
+            return None
+
+    unique = {}
+    for jobs in run_stage("battle", fetch_account, account_paths):
+        for client, role, battle in jobs:
+            unique.setdefault((role["roleId"], str(battle["battleId"])), (client, role, battle))
+    matches = [info for info in run_stage("battle", fetch_detail, unique.values(), progress=progress)
+               if info and info["events"]]
     found = []
     mode = "human" if folder.name.endswith(("_human_only", "_只剪活人")) else "all"
     if local:

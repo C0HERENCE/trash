@@ -20,8 +20,9 @@ from g4p_battles import g4p_login, login_flow
 from game_for_peace.account import get_account_manager
 from game_for_peace.gp_client import GpRequestClient
 from local_media import align_events, inspect_recording, match_by_intervals, render
-from main import _collect_battles_in_windows, _collect_recent_battles, _extract_wonderful_info
+from main import role_client, _collect_battles_in_windows, _collect_recent_battles, _extract_wonderful_info
 from super_settings import load_settings, super_suffix
+from processing_limits import run_stage
 from ui_language import mode_name, tr
 
 
@@ -142,7 +143,8 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
     end = rec.start + rec.duration
     candidates = {}
     paths = (list_account_paths() or [make_account_path("1")]) if account_paths is None else account_paths
-    for path in paths:
+    def fetch_account(path):
+        rows = {}
         client = (_camp_client(path) if account_paths is None else
                   g4p_login(account_path=path, interactive=False))
         for role in client.account_manager.role_list:
@@ -159,7 +161,11 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
                 if manual and "地铁" in str(battle.get("modeDesc")):
                     continue
                 key = (str(role["roleId"]), str(battle["battleId"]))
-                candidates[key] = (client, role, battle)
+                rows[key] = (client, role, battle)
+        return rows
+
+    for rows in run_stage("battle", fetch_account, paths):
+        candidates.update(rows)
 
     details = {}
 
@@ -167,8 +173,6 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
         if key in details:
             return details[key]
         client, role, battle = candidates[key]
-        # 同一账号的不同区服可能有不同 openid，取回放前必须切回目标角色。
-        client.account_manager.game_open_id = role["openid"]
         print(tr(f"[INFO] Checking role {role['roleId']} at {battle.get('playTime')}  "
                  f"Eliminations {battle.get('killingCount')}",
                  f"[提示] 正在核对角色 {role['roleId']} 的对局  {battle.get('playTime')}  "
@@ -176,7 +180,8 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
         options = dict(settings=settings) if settings else {}
         if manual:
             options["precise"] = True
-        info = _extract_wonderful_info(client, battle, role["roleId"], **options)
+        with role_client(client, role) as active:
+            info = _extract_wonderful_info(active, battle, role["roleId"], **options)
         if not info:
             raise ValueError(tr("Camp returned no replay events for this role. Try again later.",
                                 "营地未返回该角色的回放事件，请稍后重试。"))
@@ -187,7 +192,6 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
         info.update(role=role["roleName"], battle_id=key[1],
                     result={k: battle.get(k) for k in ("modeDesc", "mapDesc", "teamRank",
                             "survivalTime", "killingCount", "damageAmount", "playTime")})
-        details[key] = info
         return info
 
     anchor = None
@@ -204,20 +208,28 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
             anchor, values = keys[index], (seconds, number)
         else:
             anchor = _choose_manual_battle(candidates)
-        if anchor is None or not _calibrate(rec, anchor, detail(anchor), values):
+        if anchor is None:
+            return []
+        details[anchor] = detail(anchor)
+        if not _calibrate(rec, anchor, details[anchor], values):
             return []
         end = rec.start + rec.duration
     elif rec.clock in ("文件时间估算", "视频创建时间"):
         # 转存文件的修改时间可能与录制无关。用近期战绩检验画面中的淘汰序列。
         epochs = []
+        keys = []
         for key, (_, _, battle) in candidates.items():
             count = str(battle.get("killingCount", ""))
             if not battle.get("_team") and count.isdigit() and int(count) >= 5:
-                epochs.extend(e["event_ts"].timestamp() for e in detail(key)["events"] if e["type"] == "淘汰")
+                keys.append(key)
+        for key, info in zip(keys, run_stage("battle", detail, keys)):
+            details[key] = info
+            epochs.extend(e["event_ts"].timestamp() for e in info["events"] if e["type"] == "淘汰")
         match_by_intervals(rec, epochs)
         end = rec.start + rec.duration
 
     matches = []
+    eligible = []
     for key, (_, _, battle) in candidates.items():
         if anchor and key[0] != anchor[0]:
             continue
@@ -225,7 +237,8 @@ def camp_matches(rec, *, settings=None, account_paths=None, manual_prompt=None):
         finish = start + _survival(battle)
         if key != anchor and (start >= end or finish + 60 < rec.start):
             continue
-        info = detail(key)
+        eligible.append((key, start, finish))
+    for (key, start, finish), info in zip(eligible, run_stage("battle", detail, [row[0] for row in eligible])):
         if not any(rec.start <= e["event_ts"].timestamp() < end for e in info["events"]):
             continue
         if any(start < prev_end and prev_start < finish and who != key[0]

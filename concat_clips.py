@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, List
 from sync_merge import NO_WINDOW, merge_synced
+from processing_limits import run_stage
 from ui_language import tr
 
 NAME_RE = re.compile(r"^clip_(\d+)_(\d+)(?:_(?:human|bot|mixed|action|活人|人机|混合))?\.mp4$", re.IGNORECASE)
@@ -307,6 +308,7 @@ def normalize_each_then_concat_copy(
     encoder: str,
     is_gpu_encoder: bool,
     out_path: Path,
+    workers: int = 1,
 ) -> Path:
     """
     If clips have mismatched stream parameters, concat demuxer may fail.
@@ -316,10 +318,9 @@ def normalize_each_then_concat_copy(
     norm_dir.mkdir(parents=True, exist_ok=True)
 
     v_args = vcodec_args_for(encoder, is_gpu_encoder)
-    norm_files: List[Path] = []
-    for i, src in enumerate(files, 1):
-        dst = norm_dir / (src.stem + ".mp4")
-        norm_files.append(dst)
+    def normalize(item):
+        i, src = item
+        dst = norm_dir / f"{i:06d}_{src.stem}.mp4"
 
         cmd = [
             str(ffmpeg),
@@ -340,6 +341,9 @@ def normalize_each_then_concat_copy(
         run_check(cmd, tr(f"normalize ({i}/{len(files)}): {src.name} -> {dst.name}",
                           f"统一片段格式（{i}/{len(files)}） {src.name} -> {dst.name}"))
 
+        return dst
+
+    norm_files = run_stage("encode", normalize, enumerate(files, 1), workers=workers)
     list_norm = work_dir / "_ffmpeg_concat_list_norm.txt"
     write_concat_list(list_norm, norm_files)
     # concat demuxer 对音频流的逐文件偏移会缓慢漂移（实测约 16ms/段，单向累积），
@@ -359,7 +363,7 @@ def _manual_merge(args, ffmpeg, ffprobe, files, target_dir, out_path):
             video = next((s for s in meta.get("streams", []) if s.get("codec_type") == "video"), {})
             fps = args.fps if args.fps > 0 else pick_target_fps_from_first(video)
             encoder, gpu = detect_gpu_encoder(ffmpeg, use_cpu_only=args.cpu_only)
-            normalize_each_then_concat_copy(ffmpeg, files, work, fps, encoder, gpu, movie)
+            normalize_each_then_concat_copy(ffmpeg, files, work, fps, encoder, gpu, movie, workers=args.workers)
         else:
             print(tr("[Warn] Raw joins may drift at cut points. Use --strategy sync to align them.",
                      "[警告] 原样拼接可能在切点处产生音画漂移。使用 --strategy sync 可自动对齐。"))
@@ -382,6 +386,7 @@ def main():
     ap.add_argument("--strategy", default="auto", choices=["auto", "sync", "copy", "remux", "audiofix", "reencode"],
                     help="auto/sync/audiofix repair cut boundaries, reencode renders all frames, copy/remux are raw")
     ap.add_argument("--fps", type=int, default=0, help="Target frame rate for re-encoding (0 = auto, typically 30 or 60)")
+    ap.add_argument("--workers", type=int, choices=range(1, 5), default=1)
     ap.add_argument("--cpu-only", action="store_true", help="Use CPU encoding even when a GPU is available")
     ap.add_argument("--keep-temp", action="store_true", help="Keep intermediate folders such as _fixed and _norm")
     args = ap.parse_args()

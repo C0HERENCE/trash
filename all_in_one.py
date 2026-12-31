@@ -348,6 +348,22 @@ def do_upload():
     return _upload_video_path(video_path, template, replay_start_time=replay_start_time)
 
 
+def _uploader_type():
+    from processing_limits import limit
+    cap = limit("upload")
+    base = video_uploader.VideoUploader
+    if not cap:
+        return base
+
+    class LimitedUploader(base):
+        async def _preupload(self, page):
+            config = await super()._preupload(page)
+            # Keep the service-provided ceiling when it is lower than the desktop limit.
+            return {**config, "threads": min(cap, config["threads"])}
+
+    return LimitedUploader
+
+
 def _upload_video_path(video_path: Path, template: dict, replay_start_time: int | None = None,
                        *, local_job=None) -> int:
     tid = template.get("tid", 4)
@@ -438,7 +454,7 @@ def _upload_video_path(video_path: Path, template: dict, replay_start_time: int 
     for line in upload_lines:
         submitted_cid = None
         submit_started = False
-        uploader = video_uploader.VideoUploader(
+        uploader = _uploader_type()(
             pages=[page],
             meta=meta,
             credential=credential,

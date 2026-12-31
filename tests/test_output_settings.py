@@ -71,7 +71,8 @@ class OutputSettingsTests(unittest.TestCase):
 
     def test_invalid_preferences_do_not_overwrite_saved_configuration(self):
         original = settings.save_preferences(dict(title="旧标题"))
-        for bad in (dict(download_workers="0"), dict(download_workers="9"), dict(ReplayRoot=str(self.root), Title="wrong fields"),
+        for bad in (dict(merge_workers="5"), dict(upload_workers="9"), dict(probe_workers="0"),
+                    dict(download_workers="0"), dict(download_workers="9"), dict(ReplayRoot=str(self.root), Title="wrong fields"),
                     dict(local_root="relative"), dict(replay_root=str(self.source)),
                     dict(template_path=str(self.source)), dict(title="x" * 76 + "{date}")):
             with self.assertRaises(ValueError):

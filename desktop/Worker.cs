@@ -81,6 +81,14 @@ public sealed class Preferences
 {
     public Dictionary<string, string> Upload { get; set; } = new();
     public string DownloadWorkers { get; set; } = "4";
+    public string BattleWorkers { get; set; } = "2";
+    public string UploadWorkers { get; set; } = "0";
+    public string ProbeWorkers { get; set; } = "4";
+    public string ClockWorkers { get; set; } = "2";
+    public string RepairWorkers { get; set; } = "2";
+    public string LocalWorkers { get; set; } = "2";
+    public string EncodeWorkers { get; set; } = "1";
+    public string MergeWorkers { get; set; } = "1";
     public string HumanBefore { get; set; } = "12";
     public string HumanAfter { get; set; } = "5";
     public string BotBefore { get; set; } = "5";

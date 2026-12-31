@@ -18,12 +18,33 @@ public partial class MainWindow
     private string TemplateName => state.Preferences.TemplatePath.Length > 0
         ? Path.GetFileName(state.Preferences.TemplatePath) : "upload_template.json";
 
+    private void SetWorkerCounts(Preferences prefs)
+    {
+        DownloadWorkers.Text = prefs.DownloadWorkers;
+        BattleWorkers.Text = prefs.BattleWorkers;
+        UploadWorkers.Text = prefs.UploadWorkers;
+        ProbeWorkers.Text = prefs.ProbeWorkers;
+        ClockWorkers.Text = prefs.ClockWorkers;
+        RepairWorkers.Text = prefs.RepairWorkers;
+        LocalWorkers.Text = prefs.LocalWorkers;
+        EncodeWorkers.Text = prefs.EncodeWorkers;
+        MergeWorkers.Text = prefs.MergeWorkers;
+    }
+
+    private void ResetWorkers(object sender, RoutedEventArgs e) => SetWorkerCounts(new Preferences());
+
+    private void SerialWorkers(object sender, RoutedEventArgs e)
+    {
+        foreach (var input in WorkerGrid.Children.OfType<StackPanel>().SelectMany(p => p.Children.OfType<TextBox>()))
+            input.Text = "1";
+    }
+
     private void LoadPreferences()
     {
         UseChinese.IsChecked = !English;
         UseEnglish.IsChecked = English;
         ReplayPlaceholder.Text = L("默认 · ", "Default · ") + Path.Combine(Root, "clips");
-        DownloadWorkers.Text = state.Preferences.DownloadWorkers;
+        SetWorkerCounts(state.Preferences);
         HumanBefore.Text = state.Preferences.HumanBefore;
         HumanAfter.Text = state.Preferences.HumanAfter;
         BotBefore.Text = state.Preferences.BotBefore;
@@ -113,6 +134,14 @@ public partial class MainWindow
         }
         var preferences = new Preferences { ReplayRoot = ReplayRoot.Text, LocalRoot = LocalRoot.Text,
             DownloadWorkers = DownloadWorkers.Text,
+            BattleWorkers = BattleWorkers.Text,
+            UploadWorkers = UploadWorkers.Text,
+            ProbeWorkers = ProbeWorkers.Text,
+            ClockWorkers = ClockWorkers.Text,
+            RepairWorkers = RepairWorkers.Text,
+            LocalWorkers = LocalWorkers.Text,
+            EncodeWorkers = EncodeWorkers.Text,
+            MergeWorkers = MergeWorkers.Text,
             HumanBefore = HumanBefore.Text, HumanAfter = HumanAfter.Text,
             BotBefore = BotBefore.Text, BotAfter = BotAfter.Text,
             TemplatePath = TemplatePath.Text, Title = UploadTitle.Text, Upload = ReadUploadForm() };

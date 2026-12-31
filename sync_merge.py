@@ -16,6 +16,7 @@ import tempfile
 from threading import Event
 import time
 
+from processing_limits import run_stage
 from ui_language import tr
 
 
@@ -185,19 +186,24 @@ def _video_input(cuts, work, ffmpeg, job, inband, progress):
     scale = cuts[0].scale
     parts = []
     cursor = 0
+    def prepare(item):
+        i, cut = item
+        if cut.prefix:
+            _prefix(cut, work / f"head_{i}.mp4", ffmpeg, job)
+
+    def prepared(done, total):
+        if progress:
+            progress("cuts", done, total)
+        if done == 1 or done % 5 == 0 or done == total:
+            print(tr(f"[Sync] Prepared cuts {done}/{total}", f"[同步] 已处理切点 {done}/{total}"), flush=True)
+
+    run_stage("repair", prepare, enumerate(cuts), progress=prepared, cancel=job.cancel_event)
     for i, cut in enumerate(cuts):
         if cut.prefix:
-            head = work / f"head_{i}.mp4"
-            _prefix(cut, head, ffmpeg, job)
-            parts.append((cursor, head, 0))
+            parts.append((cursor, work / f"head_{i}.mp4", 0))
         if cut.key < cut.end:
             parts.append((cursor + cut.key - cut.start + cut.guard, cut.path, cut.key + cut.guard))
         cursor += cut.length
-        if progress:
-            progress("cuts", i + 1, len(cuts))
-        if i == 0 or (i + 1) % 5 == 0 or i + 1 == len(cuts):
-            print(tr(f"[Sync] Prepared cuts {i+1}/{len(cuts)}",
-                     f"[同步] 已处理切点 {i+1}/{len(cuts)}"), flush=True)
 
     lines = ["ffconcat version 1.0"]
 
@@ -319,25 +325,29 @@ def merge_synced(files: list[Path], out_path: Path, *, ffmpeg: Path, ffprobe: Pa
     if not files or out_path.resolve() in files or out_path.is_symlink():
         raise ValueError(tr("Check input files and output path.", "请检查输入片段与输出路径，不能覆盖原片。"))
     job = _Job(timeout, cancel_event)
-    cuts = []
-    for i, path in enumerate(files, 1):
+    def inspect(path):
         try:
             if len(files) == 1:
-                # Nothing to stitch. Keep the original MP4 edit list intact.
                 _streams(path, ffprobe, job)
-                break
-            cut = _inspect(path, ffprobe, job)
-            if cuts and (cut.video["extradata"] != cuts[0].video["extradata"]
-                         or cut.scale != cuts[0].scale or bool(cut.audio) != bool(cuts[0].audio)):
-                raise ValueError(tr("Incompatible codec headers, video clocks or missing audio.",
-                                    "视频编码参数、时基不一致，或有片段缺少音轨。"))
-            cuts.append(cut)
+                return None
+            return _inspect(path, ffprobe, job)
         except (KeyError, ValueError, TypeError) as exc:
             raise ValueError(f"{path.name} — {exc}") from exc
+
+    def inspected(i, count):
         if progress:
-            progress("probe", i, len(files))
-        if i == 1 or i % 10 == 0 or i == len(files):
-            print(tr(f"[Sync] Checked {i}/{len(files)} clips", f"[同步] 已检查 {i}/{len(files)} 段"), flush=True)
+            progress("probe", i, count)
+        if i == 1 or i % 10 == 0 or i == count:
+            print(tr(f"[Sync] Checked {i}/{count} clips", f"[同步] 已检查 {i}/{count} 段"), flush=True)
+
+    cuts = run_stage("probe", inspect, files, progress=inspected, cancel=cancel_event)
+    if len(files) == 1:
+        cuts = []
+    for cut in cuts[1:]:
+        if (cut.video["extradata"] != cuts[0].video["extradata"]
+                or cut.scale != cuts[0].scale or bool(cut.audio) != bool(cuts[0].audio)):
+            raise ValueError(f"{cut.path.name} — " + tr("Incompatible codec headers, video clocks or missing audio.",
+                                                       "视频编码参数、时基不一致，或有片段缺少音轨。"))
 
     total = sum(c.frames for c in cuts)
     heads = sum(c.prefix for c in cuts)

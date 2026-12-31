@@ -15,6 +15,7 @@ from auto_cut import preprocess_wonderful
 from clip_labels import AFTER, BEFORE, CLIP_MODES, clip_filename
 from super_highlights import select_events
 from super_settings import load_settings
+from processing_limits import run_stage, limit
 from ui_language import tr
 
 BIN = Path(__file__).resolve().parent / "bin"
@@ -238,24 +239,34 @@ def _align_counter(rec, matches):
         groups[-1].append((t, e))
     found = []
     native = False
-    for index, group in enumerate(groups, 1):
-        if index == 1 or index % 10 == 0 or index == len(groups):
-            print(f"{tr('[INFO] Checking the on-screen elimination counter', '[提示] 正在核对画面中的淘汰计数')} {index}/{len(groups)}")
+    def scan(group, mode):
         left, right = max(0, group[0][0] - radius), min(rec.duration, group[-1][0] + radius)
-        changes = list(_counter_changes(rec, left, right, native=native))
-        if len(changes) < len(group):
-            alternate = list(_counter_changes(rec, left, right, native=not native))
-            if len(alternate) >= len(group):
-                native = not native
-                changes = alternate
-        changes.sort(key=lambda x: -x[1])
-        # 先选跳变最清晰的帧，再按时间配对，防止两次淘汰共用同一帧。
-        selected = sorted(changes[:len(group)])
-        if len(selected) != len(group):
-            continue
-        for (t, e), (stamp, _) in zip(group, selected):
-            if abs(stamp - t) <= radius:
-                found.append((stamp - t, e, stamp))
+        return list(_counter_changes(rec, left, right, native=mode))
+
+    # Preserve the adaptive counter mode: if an earlier group changed it, retry
+    # the prefetched group in the newly preferred mode before matching frames.
+    width = limit("clock")
+    for offset in range(0, len(groups), width):
+        batch = groups[offset:offset + width]
+        initial = native
+        prefetched = run_stage("clock", lambda g: scan(g, initial), batch)
+        for index, (group, first) in enumerate(zip(batch, prefetched), offset + 1):
+            if index == 1 or index % 10 == 0 or index == len(groups):
+                print(f"{tr('[INFO] Checking the on-screen elimination counter', '[提示] 正在核对画面中的淘汰计数')} {index}/{len(groups)}")
+            changes = first if native == initial else scan(group, native)
+            if len(changes) < len(group):
+                alternate = first if native != initial else scan(group, not native)
+                if len(alternate) >= len(group):
+                    native = not native
+                    changes = alternate
+            changes.sort(key=lambda x: -x[1])
+            # 先选跳变最清晰的帧，再按时间配对，防止两次淘汰共用同一帧。
+            selected = sorted(changes[:len(group)])
+            if len(selected) != len(group):
+                continue
+            for (t, e), (stamp, _) in zip(group, selected):
+                if abs(stamp - t) <= radius:
+                    found.append((stamp - t, e, stamp))
 
     hits = []
     if found:
@@ -405,9 +416,13 @@ def render(rec, segments, folder):
     modes = [True, False] if rec.video["codec_name"] == "h264" else [False]
     for copy in modes:
         try:
-            for i, seg in enumerate(segments, 1):
-                print(f"{tr('[INFO] Exporting', '[提示] 正在导出片段')} {i}/{len(segments)}  {seg['file']}")
+            def cut_segment(seg):
                 _cut(rec, seg, folder / seg["file"], copy)
+
+            if len({s["file"] for s in segments}) != len(segments):
+                raise ValueError(tr("Duplicate clip names.", "存在同名片段，请调整剪辑时长。"))
+            run_stage("local" if copy else "encode", cut_segment, segments,
+                      progress=lambda i, n: print(tr(f"[INFO] Exported {i}/{n}", f"[提示] 已导出片段 {i}/{n}")))
             print(tr(f"[INFO] Merging {len(segments)} clips ({duration:.2f} seconds).",
                      f"[提示] 正在合并 {len(segments)} 个片段，共 {duration:.2f} 秒。"))
             _merge(rec, segments, folder, target)

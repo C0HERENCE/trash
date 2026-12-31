@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ui_language import menu_session, tr
+from processing_limits import limit, processing_limits, run_stage
 from output_settings import clip_timing, download_workers, read_preferences, save_preferences, upload_template
 
 ROOT = Path(__file__).resolve().parent
@@ -225,7 +226,7 @@ def merge_progress(stage, current, total):
     send("progress", text=f"{title}  {detail}", current=current, total=total)
 
 
-def merge_folder(folder, strategy, cancel):
+def merge_folder(folder, strategy, cancel, *, lanes=1):
     from concat_clips import collect_clips
     folder = Path(folder).resolve(strict=True)
     files, _ = collect_clips(folder)
@@ -239,7 +240,7 @@ def merge_folder(folder, strategy, cancel):
         timing = {}
         try:
             merge_synced(files, target, ffmpeg=BIN / "ffmpeg.exe", ffprobe=BIN / "ffprobe.exe",
-                         cancel_event=cancel, progress=merge_progress, timing=timing)
+                         cancel_event=cancel, progress=merge_progress if lanes == 1 else None, timing=timing)
         except ValueError as exc:
             raise ValueError(tr("Sync merge stopped. Check the clips or select Full re-encode. ",
                                 "同步拼接已停止。请检查片段，或手动选择「完整重编码」。") + str(exc)) from exc
@@ -247,7 +248,8 @@ def merge_folder(folder, strategy, cancel):
             catalog(folder, movie=target, timing=timing, write=True, files=files)
     elif strategy == "reencode":
         cmd = [sys.executable, "-X", "utf8", "-u", str(ROOT / "concat_clips.py"),
-               "--dir", str(folder), "--out", target.name, "--strategy", "reencode"]
+               "--dir", str(folder), "--out", target.name, "--strategy", "reencode",
+               "--workers", str(max(1, limit("encode") // lanes))]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                               creationflags=NO_WINDOW, encoding="utf-8", errors="replace") as process:
             for line in process.stdout:
@@ -258,8 +260,32 @@ def merge_folder(folder, strategy, cancel):
         raise ValueError(tr("Choose a merge method.", "请选择合并方式。"))
     if not target.is_file() or not target.stat().st_size:
         raise ValueError(tr("The merged video is missing.", "未生成成片。"))
-    send("output", path=str(target))
     return target
+
+
+def merge_batch(paths, strategy, cancel):
+    folders = [Path(p).resolve() for p in paths]
+    if len(set(folders)) != len(folders):
+        raise ValueError(tr("Duplicate merge folder.", "同一目录不能重复合并。"))
+    lanes = min(limit("merge"), len(folders))
+    if strategy == "reencode":
+        lanes = min(lanes, limit("encode"))
+
+    def merge(path):
+        if lanes == 1:
+            return merge_folder(path, strategy, cancel)
+        return merge_folder(path, strategy, cancel, lanes=lanes)
+
+    def progress(done, total):
+        send("progress", text=tr(f"Merged folders  {done}/{total}", f"已合并目录  {done}/{total}"),
+             current=done, total=total)
+
+    if folders:
+        progress(0, len(folders))
+    movies = run_stage("merge", merge, folders, workers=lanes, cancel=cancel, progress=progress)
+    for movie in movies:
+        send("output", path=str(movie))
+    return movies
 
 
 def replay(request):
@@ -291,25 +317,24 @@ def replay(request):
     failures = []
     completed = 0
     rows = result["replay_results"]
-    for index, row in enumerate(rows, 1):
-        if cancel.is_set():
-            raise InterruptedError()
+    ready = []
+    for row in rows:
         if row.get("skipped_reason"):
             continue
         if row.get("failed_messages") or not row.get("clip_files"):
             failures.append(row["live_key"])
-            continue
-        folder = Path(row["output_dir"])
-        if request.get("merge"):
-            send("progress", text=tr(f"Merging replay  {index}/{len(rows)}", f"合并回放  {index}/{len(rows)}"))
-            movie = merge_folder(folder, request.get("strategy", "sync"), cancel)
-            if cancel.is_set():
-                raise InterruptedError()
-            if upload and menu._upload_video_path(movie, template, row["start_time"]) != 0:
-                failures.append(row["live_key"])
-                continue
         else:
-            send("output", path=str(folder))
+            ready.append(row)
+    paths = [Path(row["output_dir"]) for row in ready]
+    movies = merge_batch(paths, request.get("strategy", "sync"), cancel) if request.get("merge") else paths
+    for row, movie in zip(ready, movies):
+        if cancel.is_set():
+            raise InterruptedError()
+        if not request.get("merge"):
+            send("output", path=str(movie))
+        if upload and menu._upload_video_path(movie, template, row["start_time"]) != 0:
+            failures.append(row["live_key"])
+            continue
         completed += 1
     if failures:
         raise ValueError(tr(f"Failed replays: {', '.join(failures)}", f"以下场次未完整处理。{', '.join(failures)}"))
@@ -319,6 +344,13 @@ def replay(request):
 
 
 def dispatch(req):
+    if req["op"] in ("replay", "local", "merge", "upload", "backfill", "clips"):
+        with processing_limits(read_preferences()):
+            return _dispatch(req)
+    return _dispatch(req)
+
+
+def _dispatch(req):
     op = req["op"]
     if op == "upload_form":
         from output_settings import upload_form
@@ -411,11 +443,7 @@ def dispatch(req):
         cancel = cancellation_event()
         if not paths:
             raise ValueError(tr("Choose a folder.", "请选择片段目录。"))
-        for i, path in enumerate(paths, 1):
-            send("progress", text=tr(f"Merging folder  {i}/{len(paths)}", f"合并目录  {i}/{len(paths)}"))
-            if cancel.is_set():
-                raise InterruptedError()
-            merge_folder(path, req["strategy"], cancel)
+        merge_batch(paths, req["strategy"], cancel)
     elif op in ("upload_preview", "upload"):
         import all_in_one as menu
         from clip_catalog import movie_metadata
